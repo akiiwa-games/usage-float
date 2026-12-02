@@ -228,6 +228,61 @@ class UsageSafetyTests(unittest.TestCase):
             self.assertEqual(usage.provider_poll_seconds('claude-2'), 300)
             self.assertEqual(usage.provider_poll_seconds('claude'), 1800)
 
+    def agy(self, age=0, reset_age=None):
+        now = datetime.now(timezone.utc)
+        reset = None if reset_age is None else (now - timedelta(seconds=reset_age)).isoformat()
+        return usage.ProviderUsage(provider_id='antigravity', display_name='agy',
+            windows=[usage.UsageWindow('gemini', 'Gemini', 40, reset)],
+            fetched_at=(now - timedelta(seconds=age)).isoformat())
+
+    def test_antigravity_polls_hourly_whatever_the_activity(self):
+        for workers in ({'antigravity': 1}, {}):
+            with self.subTest(workers=workers):
+                self.activity(workers)
+                self.assertEqual(usage.provider_poll_seconds('antigravity'), 3600)
+        self.assertEqual(usage.provider_poll_seconds('claude'), 1800)   # other providers keep their cadence
+
+    def test_antigravity_reading_is_reused_and_fresh_within_the_hour(self):
+        self.activity({'antigravity': 1})
+        usage.cache_put_provider(self.agy(age=1800))
+        with patch.object(usage, 'fetch_antigravity_usage') as agy:
+            [result] = usage.collect_local_usage(['antigravity'])
+        agy.assert_not_called()
+        self.assertFalse(result.stale)
+        self.assertEqual(usage.load_usage_cache()['poll']['antigravity']['seconds'], 3600)
+
+    def test_antigravity_rereads_after_the_hour_and_on_manual_refresh(self):
+        self.activity({'antigravity': 1})
+        for age, force in ((3700, False), (60, True)):
+            with self.subTest(age=age, force=force):
+                usage.CACHE_PATH.unlink(missing_ok=True)
+                usage.cache_put_provider(self.agy(age=age))
+                with patch.object(usage, 'fetch_antigravity_usage', return_value=self.agy()) as agy:
+                    usage.collect_local_usage(['antigravity'], force=force)
+                agy.assert_called_once()
+
+    def test_antigravity_failures_retry_hourly_not_every_tick(self):
+        self.activity({})
+        failure = usage.ProviderUsage('antigravity', 'agy', available=False, error='更新失败')
+        with patch.object(usage, 'fetch_antigravity_usage', return_value=failure) as agy:
+            usage.collect_local_usage(['antigravity'])
+            usage.collect_local_usage(['antigravity'])
+        agy.assert_called_once()
+
+    def test_antigravity_reset_rereads_once_then_waits_the_hour(self):
+        self.activity({})
+        usage.cache_put_provider(self.agy(age=1800, reset_age=900))
+        with patch.object(usage, 'fetch_antigravity_usage', return_value=self.agy(1800, 900)) as agy:
+            usage.collect_local_usage(['antigravity'])
+            usage.collect_local_usage(['antigravity'])
+        agy.assert_called_once()
+        def age_attempt(cache):   # ten minutes after the reset reread: still within the hour
+            cache['attempts']['antigravity']['at'] -= 600
+        usage.update_usage_cache(age_attempt)
+        with patch.object(usage, 'fetch_antigravity_usage', return_value=self.agy(1800, 900)) as agy:
+            usage.collect_local_usage(['antigravity'])
+        agy.assert_not_called()
+
     def reset_item(self, read_age, reset_age):
         now = datetime.now(timezone.utc)
         return usage.ProviderUsage(provider_id='claude', display_name='claude',

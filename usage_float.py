@@ -481,6 +481,9 @@ GROK_BILLING_URL = "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCredits
 REFRESH_SECONDS = 300
 IDLE_REFRESH_SECONDS = 1800
 UNKNOWN_ACTIVITY_REFRESH_SECONDS = 900
+# `agy -p /usage` starts a whole CLI run: read it hourly in the background. A
+# manual refresh (F5 / 立即刷新) still reads it at once.
+ANTIGRAVITY_REFRESH_SECONDS = 3600
 CLAUDE_429_BACKOFF_SECONDS = 900
 WINDOW_ALPHA = 0.92  # higher alpha = sharper GDI text on Windows layered windows
 WARN_PCT = 70
@@ -8190,6 +8193,8 @@ def refresh_local_activity(output: Path | None = None, now: float | None = None)
 
 def provider_poll_seconds(provider_id: str) -> int:
     """Local session activity controls quota polling, not the panel layout."""
+    if provider_id == 'antigravity':
+        return ANTIGRAVITY_REFRESH_SECONDS
     if claude_magpie_source(provider_id) is not None:
         # Read from the VPS gateway: its usage moves without local sessions.
         return REFRESH_SECONDS
@@ -8324,12 +8329,15 @@ def collect_local_usage(providers: list[str], *, force: bool = False) -> list[Pr
                 # A window that reset after the reading is due now, not after the idle cadence.
                 resets = [_iso_epoch(w.resets_at, 0) for w in (cached.windows if cached else []) if w.resets_at]
                 passed = [r for r in resets if observed < r <= now_ts]
-                reset_due = bool(passed) and (last_attempt < max(passed) or now_ts - last_attempt >= REFRESH_SECONDS)
+                # Antigravity's reading is current for its whole hourly cadence, and a retry after a
+                # reset also waits that long: each read is a full `agy` run.
+                fresh_for = ANTIGRAVITY_REFRESH_SECONDS if pid == 'antigravity' else REFRESH_SECONDS
+                reset_due = bool(passed) and (last_attempt < max(passed) or now_ts - last_attempt >= fresh_for)
                 if not force and not reset_due and 0 <= age < poll:
                     if cached:
                         # Keep exactly the same numbers/titles. Staleness is
                         # metadata for routing, not an extra panel label.
-                        cached.stale = bool(raw.get('stale', True)) or time.time() - observed >= REFRESH_SECONDS
+                        cached.stale = bool(raw.get('stale', True)) or time.time() - observed >= fresh_for
                         out.append(cached)
                     else:
                         remembered = _cached_permission_usage(pid, raw, key)
