@@ -180,7 +180,7 @@ class MagpiePoolTests(unittest.TestCase):
         week = rows['seven_day']
         self.assertTrue(week.refill)
         self.assertEqual(week.resets_at, self.a['windows'][1]['resetsAt'])  # a refills first
-        self.assertEqual(rows['five_hour'].resets_at, self.a['windows'][0]['resetsAt'])  # b's 0% gives nothing back
+        self.assertEqual(rows['five_hour'].resets_at, self.a['windows'][0]['resetsAt'])  # a resets first
         states = usage.pool_members_state(quota['usage_details'])
         self.assertEqual(usage.pool_next_refill(states, 'seven_day'), self.a['windows'][1]['resetsAt'])
         lines = usage.pool_detail_text(quota['usage_details'], now=self.now.timestamp()).splitlines()
@@ -191,6 +191,62 @@ class MagpiePoolTests(unittest.TestCase):
                                      windows=[usage.UsageWindow(id='seven_day', label='7d', used_pct=10.0,
                                                                 resets_at=self.a['windows'][1]['resetsAt'])])
         self.assertFalse(usage.iter_display_rows([single], ['claude'])[0].refill)
+
+    def test_a_pool_row_always_picks_the_soonest_counted_member_reset_regardless_of_spend(self):
+        at = lambda hours: (self.now + timedelta(hours=hours)).isoformat()
+        cases = [
+            ('all_zero', [
+                self.account('a', 0, 0, 4),
+                self.account('b', 0, 0, 6),
+            ], 0),
+            ('two_pct_vs_zero_pct', [
+                self.account('a', 0, 2, 4),
+                self.account('b', 0, 0, 6),
+            ], 0),
+            ('high_spend_resets_later_than_zero_pct', [
+                self.account('a', 0, 0, 1),
+                self.account('b', 80, 80, 3),
+            ], 0),
+        ]
+        for label, accounts, expected_idx in cases:
+            with self.subTest(case=label):
+                quota, windows = self.parse(*accounts)
+                pool = usage.ProviderUsage(provider_id='claude-2', display_name='claude-2', plan_label=quota['plan'],
+                                           windows=[usage.UsageWindow(**w) for w in windows],
+                                           usage_details=quota['usage_details'], fetched_at=quota['readAt'])
+                rows = {r.window_id: r for r in usage.iter_display_rows([pool], ['claude-2:7d', 'claude-2:5h'])}
+                self.assertEqual(rows['seven_day'].resets_at, accounts[expected_idx]['windows'][1]['resetsAt'])
+                self.assertTrue(rows['seven_day'].refill)
+
+        # Uncounted, missing, invalid, and already-passed resets are skipped.
+        details = {
+            'kind': 'magpie_pool',
+            'members': [
+                {'label': 'u***', 'counted': False, 'read_at': at(-0.1),
+                 'windows': {'seven_day': {'used_pct': 90.0, 'resets_at': at(1)}}},
+                {'label': 'n***', 'counted': True, 'read_at': at(-0.1),
+                 'windows': {'seven_day': {'used_pct': 0.0, 'resets_at': None}}},
+                {'label': 'i***', 'counted': True, 'read_at': at(-0.1),
+                 'windows': {'seven_day': {'used_pct': 0.0, 'resets_at': 'bad-date'}}},
+                {'label': 'p***', 'counted': True, 'read_at': at(-2),
+                 'windows': {'seven_day': {'used_pct': 20.0, 'resets_at': at(-1)}}},
+                {'label': 'v***', 'counted': True, 'read_at': at(-0.1),
+                 'windows': {'seven_day': {'used_pct': 1.0, 'resets_at': at(36)}}},
+            ],
+        }
+        states = usage.pool_members_state(details, now=self.now.timestamp())
+        self.assertEqual(usage.pool_next_refill(states, 'seven_day'), at(36))
+
+        no_future = {
+            'kind': 'magpie_pool',
+            'members': [
+                {'label': 'a***', 'counted': True, 'read_at': at(-0.1),
+                 'windows': {'seven_day': {'used_pct': 0.0, 'resets_at': None}}},
+                {'label': 'b***', 'counted': True, 'read_at': at(-2),
+                 'windows': {'seven_day': {'used_pct': 10.0, 'resets_at': at(-1)}}},
+            ],
+        }
+        self.assertIsNone(usage.pool_next_refill(usage.pool_members_state(no_future, now=self.now.timestamp()), 'seven_day'))
 
     def test_pool_bars_are_thinner_but_stay_visible(self):
         self.assertEqual(usage.panel_pool_bar_geometry(8, 1), (8, 0))

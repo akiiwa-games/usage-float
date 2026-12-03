@@ -8416,7 +8416,7 @@ class DisplayRow:
     accounts: int = 1  # a Magpie pool of N same-plan accounts: used_pct is their mean
     detail: str | None = None  # hover text: a Magpie pool's per-account readings
     member_used: tuple[float, ...] = ()  # a Magpie pool's counted accounts, one used_pct each: one panel bar apiece
-    refill: bool = False  # resets_at is a Magpie pool's next partial refill, not when every account is full
+    refill: bool = False  # resets_at is a Magpie pool's soonest counted member reset, not when every account is full
 
     @property
     def left_pct(self) -> float | None:
@@ -8487,8 +8487,6 @@ def items_without_window(providers: list[ProviderUsage]) -> dict[str, tuple[str,
 
 # A Magpie account is read only when asked, so a reading this old is marked on its hover line.
 POOL_MEMBER_STALE_SECONDS = 1800
-# An account this little spent gives nothing back when it resets, so its reset is not the pool's next refill.
-POOL_REFILL_MIN_USED_PCT = 5.0
 POOL_WINDOW_NAMES = (("seven_day", "7d"), ("five_hour", "5h"))
 
 
@@ -8519,9 +8517,9 @@ def pool_members_state(details: dict[str, Any] | None, now: float | None = None)
 
 
 def pool_next_refill(states: list[dict[str, Any]], window_id: str) -> str | None:
-    """When a pool window next gets quota back: the soonest reset of a counted account that spent some."""
+    """When a pool window's soonest counted member resets, regardless of how much it spent."""
     counted = [w for s in states if s["counted"] and isinstance(w := s["windows"].get(window_id), dict)]
-    pending = [w["resets_at"] for w in counted if w["resets_at"] and w["used_pct"] >= POOL_REFILL_MIN_USED_PCT]
+    pending = [w["resets_at"] for w in counted if w["resets_at"]]
     return min(pending, key=lambda at: _iso_epoch(at, 0)) if len(counted) > 1 and pending else None
 
 
@@ -8696,7 +8694,7 @@ def _expand_display_rows(providers: list[ProviderUsage]) -> list[DisplayRow]:
                     title = f"{name} {w.label}"
                 else:
                     title = name
-                # A pool counts down to its next partial refill; each account's own reset is on the hover.
+                # A pool counts down to its soonest counted member's reset; each account's own reset is on the hover.
                 refill = pool_next_refill(pool_members_state(p.usage_details), w.id) if resets_at else None
                 rows.append(
                     DisplayRow(
