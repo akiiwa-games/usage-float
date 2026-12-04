@@ -9209,6 +9209,93 @@ def _clamp_position(x: int, y: int, w: int = 220, h: int = 100) -> tuple[int, in
     return mx + max(20, mw - w - 40), my + 48
 
 
+def _resolve_floating_anchor(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    bounds: list[tuple[int, int, int, int]],
+) -> tuple[int, int]:
+    """Where the floating window goes for the position the user chose.
+
+    The remembered position is kept as given while its top-left corner is on
+    some monitor, even if the window hangs past an edge. Only a position that
+    lies on no monitor (a display that is gone) is moved onto a visible one.
+    """
+    for mx, my, mw, mh in bounds:
+        if mx <= x < mx + mw and my <= y < my + mh:
+            return x, y
+    if not bounds:
+        return x, y
+    mx, my, mw, mh = bounds[0]
+    return mx + max(20, mw - w - 40), my + 48
+
+
+# A press after this much input-free time may be the click that wakes the
+# screen. Displays power off after a period with no input, so the wake click
+# always follows at least that much idle time.
+WAKE_IDLE_MS = 60_000
+# After such an input, usage-number clicks are ignored for this long. This also
+# covers a wake by mouse movement followed by a click.
+WAKE_GUARD_S = 10.0
+# How often the floating window is checked against its remembered position.
+FLOAT_PLACEMENT_POLL_MS = 500
+
+
+def _tick_gap_ms(now: int, before: int) -> int:
+    """Milliseconds from ``before`` to ``now`` on the 32-bit tick clock."""
+    return (int(now) - int(before)) & 0xFFFFFFFF
+
+
+def _read_last_input_tick() -> int | None:
+    """Tick of the latest keyboard or mouse input, or None when unavailable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        return int(info.dwTime)
+    except Exception:
+        return None
+
+
+class WakeClickGuard:
+    """Ignores usage-number clicks that come straight after a long idle time.
+
+    Feed it the input tick (``note_input``) often enough to see each input;
+    the idle gap before the newest input decides whether the guard arms.
+    """
+
+    def __init__(
+        self,
+        read_tick: Any = _read_last_input_tick,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self._read_tick = read_tick
+        self._clock = clock
+        self._tick: int | None = None
+        self._armed_until = 0.0
+
+    def note_input(self) -> None:
+        tick = self._read_tick()
+        if tick is None or tick == self._tick:
+            return
+        if self._tick is not None and _tick_gap_ms(tick, self._tick) >= WAKE_IDLE_MS:
+            self._armed_until = self._clock() + WAKE_GUARD_S
+        self._tick = tick
+
+    def blocks_reset_click(self) -> bool:
+        self.note_input()
+        return self._clock() < self._armed_until
+
+
 def _hide_from_taskbar(root: Any) -> None:
     try:
         import ctypes
@@ -11055,13 +11142,47 @@ def run_ui() -> None:
         elif provider_id in discover_codex_accounts():
             open_codex_reset_cards(provider_id)
 
+    wake_guard = WakeClickGuard()
+
+    def _reset_click_allowed() -> bool:
+        """False for the first clicks after the screen was woken from idle."""
+        return not wake_guard.blocks_reset_click()
+
+    def enforce_floating_placement() -> None:
+        """Move the floating window back to the position the user gave it.
+
+        Something outside Tk (Windows, while displays change) can move the
+        window; nothing else put it back. Checked on a short timer.
+        """
+        try:
+            wake_guard.note_input()
+            if state.get("panel_active") or state.get("dragging"):
+                return
+            root.update_idletasks()
+            w, h = int(root.winfo_width()), int(root.winfo_height())
+            if w <= 1 or h <= 1:
+                return
+            target = _floating_target(w, h)
+            if (root.winfo_x(), root.winfo_y()) == target:
+                return
+            pos = _tk_position(*target)
+            root.geometry(pos)
+            if bg_layer is not None:
+                bg_layer.geometry(pos)
+        except Exception:
+            pass
+
+    def poll_float_placement() -> None:
+        enforce_floating_placement()
+        root.after(FLOAT_PLACEMENT_POLL_MS, poll_float_placement)
+
     def stop_move(event: tk.Event) -> None:
         if state.get("panel_active"):
             if event_hits_refresh(event) and not state["refreshing"]:
                 refresh_async(force=True)
             else:
                 provider_id = reset_target_at_event(event)
-                if provider_id:
+                if provider_id and _reset_click_allowed():
                     open_reset_ui(provider_id)
         elif state["dragging"]:
             state["dragging"] = False
@@ -11083,7 +11204,7 @@ def run_ui() -> None:
             refresh_async(force=True)
         else:
             provider_id = reset_target_at_event(event)
-            if provider_id:
+            if provider_id and _reset_click_allowed():
                 open_reset_ui(provider_id)
 
     def shown_items() -> list[str]:
@@ -11760,7 +11881,9 @@ def run_ui() -> None:
             else:
                 h = auto_h
 
-            x, y = root.winfo_x(), root.winfo_y()
+            # Tk reports 0,0 for a window whose move is still pending, so the
+            # remembered position, not the live one, decides where it goes.
+            x, y = _floating_target(w, h)
             geo = _tk_geometry(w, h, x, y)
             root.geometry(geo)
             if bg_layer is not None:
@@ -11848,20 +11971,27 @@ def run_ui() -> None:
         except Exception:
             pass
 
-    def _restore_floating_geometry(monitors: list[MonitorInfo]) -> None:
+    def _floating_anchor() -> tuple[int, int]:
+        """The position the user gave the floating window, not a clamped copy."""
         x = state.get("floating_x")
         y = state.get("floating_y")
         if x is None or y is None:
+            return root.winfo_x(), root.winfo_y()
+        return int(x), int(y)
+
+    def _floating_target(w: int, h: int) -> tuple[int, int]:
+        x, y = _floating_anchor()
+        bounds = [monitor.work_bounds for monitor in _enumerate_monitors()]
+        return _resolve_floating_anchor(x, y, w, h, bounds)
+
+    def _restore_floating_geometry(monitors: list[MonitorInfo]) -> None:
+        if state.get("floating_x") is None or state.get("floating_y") is None:
             primary = next((m for m in monitors if m.primary), monitors[0])
-            x = primary.work_x + max(12, primary.work_width - int(state["card_width"]) - 24)
-            y = primary.work_y + 36
-        x, y = _clamp_position(
-            int(x),
-            int(y),
-            int(state["card_width"]),
-            120,
-        )
-        state["floating_x"], state["floating_y"] = x, y
+            state["floating_x"] = primary.work_x + max(12, primary.work_width - int(state["card_width"]) - 24)
+            state["floating_y"] = primary.work_y + 36
+        # The remembered position stays as the user left it; only the placed
+        # window is moved onto a visible monitor when its display is gone.
+        x, y = _floating_target(int(state["card_width"]), 120)
         compact_geo = _tk_geometry(int(state["card_width"]), 120, x, y)
         root.geometry(compact_geo)
         if bg_layer is not None:
@@ -11891,7 +12021,6 @@ def run_ui() -> None:
                 state["monitor_device"] = panel.device
                 state["monitor_id"] = panel.monitor_id or state.get("monitor_id")
 
-        was_active = bool(state.get("panel_active"))
         state["panel_monitor"] = panel
         state["panel_active"] = panel is not None
         if panel is None and (
@@ -11910,8 +12039,9 @@ def run_ui() -> None:
                 int(state.get("floating_y") or 0),
             ) or next((m for m in monitors if m.primary), monitors[0])
             _set_runtime_dpi(floating_monitor.dpi_y)
-            if was_active or state.get("display_mode") == DISPLAY_MODE_PANEL:
-                _restore_floating_geometry(monitors)
+            # Every display change puts the floating window back where the user
+            # left it; Windows may have moved it while the displays were changing.
+            _restore_floating_geometry(monitors)
 
         set_allow_resize(bool(state["allow_resize"]), persist=False)
         cfg["display_mode"] = str(state["display_mode"])
@@ -16412,11 +16542,14 @@ def run_ui() -> None:
     else:
         ww, wh = int(state["card_width"]), 120
         if cfg.get("x") is not None and cfg.get("y") is not None:
-            x, y = _clamp_position(int(cfg["x"]), int(cfg["y"]), ww, wh)
+            x, y = int(cfg["x"]), int(cfg["y"])
         else:
             mx, my, mw, mh = _screen_bounds()[0]
             x, y = mx + max(12, mw - ww - 24), my + 36
+        # The remembered position is the one the user gave; only the placed
+        # window is moved onto a visible monitor when its display is gone.
         state["floating_x"], state["floating_y"] = x, y
+        x, y = _resolve_floating_anchor(x, y, ww, wh, _screen_bounds())
     initial_geo = _tk_geometry(ww, wh, x, y)
     root.geometry(initial_geo)
     if bg_layer is not None and panel is None:
@@ -16426,7 +16559,7 @@ def run_ui() -> None:
         except Exception:
             pass
     if panel is None:
-        cfg["x"], cfg["y"] = x, y
+        cfg["x"], cfg["y"] = state["floating_x"], state["floating_y"]
     cfg["bg_opacity"] = int(state["bg_opacity"])
     cfg["text_opacity"] = int(state["text_opacity"])
     cfg["font_size"] = int(state["font_size"])
@@ -16485,6 +16618,7 @@ def run_ui() -> None:
     root.after(250, enforce_window_band)
     root.after(1200, enforce_window_band)
     root.after(MONITOR_POLL_MS, poll_monitors)
+    root.after(FLOAT_PLACEMENT_POLL_MS, poll_float_placement)
     state["double_ctrl_job"] = root.after(
         DOUBLE_CTRL_POLL_MS,
         poll_double_ctrl_toggle,

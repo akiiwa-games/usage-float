@@ -3845,5 +3845,179 @@ class LocalAccountLayoutTests(unittest.TestCase):
             self.assertEqual(lists["provider_columns"], [["codex:7d", "grok"], ["codex:5h"]])
 
 
+def _run_floating_ui(config: dict, monitors_fn, body) -> None:
+    """Run the real floating UI against a temporary config and fake displays.
+
+    ``body`` gets run_ui's local scope inside the mocked mainloop; the window
+    is never shown to the user's desktop because no mainloop ever runs.
+    """
+    import tkinter as tk
+
+    def fake_mainloop(root, *args, **kwargs):
+        scope = sys._getframe(1).f_locals
+        try:
+            # Mapped but fully transparent: Tk still tracks the position, and
+            # nothing is visible or focused on the user's desktop.
+            scope["root"].attributes("-alpha", 0.0)
+            if scope.get("bg_layer") is not None:
+                scope["bg_layer"].attributes("-alpha", 0.0)
+            body(scope)
+        finally:
+            scope["do_quit"]()
+
+    with TemporaryDirectory() as temp_dir, \
+            patch.object(usage_float_module, "CONFIG_PATH", Path(temp_dir) / "config.json"), \
+            patch.object(usage_float_module, "fetch_all", return_value=[]), \
+            patch.object(usage_float_module.threading.Thread, "start"), \
+            patch.object(usage_float_module, "_enumerate_monitors", side_effect=monitors_fn), \
+            patch.object(tk.Tk, "mainloop", fake_mainloop):
+        (Path(temp_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        usage_float_module.run_ui()
+
+
+class FloatingPlacementTests(unittest.TestCase):
+    # Fake displays. The windows are made fully transparent for the checks.
+    OFF = 0
+    PRIMARY = usage_float_module.MonitorInfo(
+        device=r"\\.\DISPLAY1", name="Primary", x=0, y=0, width=1920, height=1080,
+        work_x=0, work_y=0, work_width=1920, work_height=1040,
+        monitor_id="MON1", primary=True,
+    )
+    SECONDARY = usage_float_module.MonitorInfo(
+        device=r"\\.\DISPLAY2", name="Secondary", x=1920, y=0, width=1920, height=1080,
+        work_x=1920, work_y=0, work_width=1920, work_height=1040,
+        monitor_id="MON2",
+    )
+
+    def test_remembered_position_on_a_monitor_is_kept_as_given(self) -> None:
+        # The float hangs past the right edge, but its corner is on the monitor.
+        anchor = usage_float_module._resolve_floating_anchor(
+            1900, 300, 335, 230, [(0, 0, 1920, 1040)]
+        )
+        self.assertEqual(anchor, (1900, 300))
+
+    def test_position_on_no_monitor_is_placed_on_a_visible_one(self) -> None:
+        # The display this position was on has gone, so the window is shown on
+        # the remaining one; the remembered position itself is not changed here.
+        anchor = usage_float_module._resolve_floating_anchor(
+            2100, 300, 335, 230, [(0, 0, 1920, 1040)]
+        )
+        self.assertEqual(anchor, (1920 - 335 - 40, 48))
+
+    def test_float_returns_to_its_position_after_the_display_comes_back(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        seen: dict[str, object] = {}
+        displays = [self.PRIMARY, self.SECONDARY]
+        off = self.OFF
+
+        def body(scope) -> None:
+            state = scope["state"]
+            sync = scope["_sync_display_runtime"]
+            root = scope["root"]
+            displays[:] = [self.PRIMARY]  # the secondary display is gone
+            sync()
+            root.update_idletasks()
+            seen["while_gone"] = (root.winfo_x(), root.winfo_y())
+            seen["card_width"] = int(state["card_width"])
+            displays[:] = [self.PRIMARY, self.SECONDARY]  # and back again
+            sync()
+            root.update_idletasks()
+            seen["after_return"] = (root.winfo_x(), root.winfo_y())
+            seen["remembered"] = (state["floating_x"], state["floating_y"])
+
+        _run_floating_ui(
+            {"x": off + 2100, "y": off + 300},
+            lambda: list(displays),
+            body,
+        )
+        off = self.OFF
+        self.assertEqual(seen["while_gone"], (off + 1920 - seen["card_width"] - 40, off + 48))
+        self.assertEqual(seen["after_return"], (off + 2100, off + 300))
+        self.assertEqual(seen["remembered"], (off + 2100, off + 300))
+
+    def test_window_moved_by_the_system_is_put_back_on_its_timer(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        import ctypes
+
+        seen: dict[str, object] = {}
+        off = self.OFF
+
+        def body(scope) -> None:
+            root = scope["root"]
+            root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+            # A move made outside Tk, as Windows does it: no geometry call.
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, off + 100, off + 100, 0, 0, 0x0001 | 0x0004 | 0x0010)
+            root.update()
+            seen["moved"] = (root.winfo_x(), root.winfo_y())
+            scope["enforce_floating_placement"]()
+            root.update_idletasks()
+            seen["after"] = (root.winfo_x(), root.winfo_y())
+
+        _run_floating_ui(
+            {"x": off + 27, "y": off + 298},
+            lambda: [self.PRIMARY],
+            body,
+        )
+        self.assertEqual(seen["moved"], (off + 100, off + 100))
+        self.assertEqual(seen["after"], (off + 27, off + 298))
+
+
+class WakeClickGuardTests(unittest.TestCase):
+    def _guard(self, tick: list[int]):
+        clock = [0.0]
+        guard = usage_float_module.WakeClickGuard(
+            read_tick=lambda: tick[0],
+            clock=lambda: clock[0],
+        )
+        return guard, clock
+
+    def test_click_straight_after_a_long_idle_is_ignored(self) -> None:
+        tick = [1_000]
+        guard, clock = self._guard(tick)
+        guard.note_input()
+        tick[0] = 1_000 + 61_000  # input came after a minute without any
+        clock[0] = 5.0
+        self.assertTrue(guard.blocks_reset_click())
+
+    def test_click_after_a_short_pause_is_honored(self) -> None:
+        tick = [1_000]
+        guard, clock = self._guard(tick)
+        guard.note_input()
+        tick[0] = 1_000 + 5_000
+        clock[0] = 5.0
+        self.assertFalse(guard.blocks_reset_click())
+
+    def test_guard_lapses_after_its_window(self) -> None:
+        tick = [1_000]
+        guard, clock = self._guard(tick)
+        guard.note_input()
+        tick[0] = 1_000 + 61_000
+        clock[0] = 0.0
+        self.assertTrue(guard.blocks_reset_click())
+        clock[0] = usage_float_module.WAKE_GUARD_S + 0.5
+        self.assertFalse(guard.blocks_reset_click())
+
+    def test_run_ui_refuses_a_reset_click_straight_after_idle(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        seen: dict[str, bool] = {}
+        tick = [1_000]
+
+        def body(scope) -> None:
+            guard = scope["wake_guard"]
+            guard._read_tick = lambda: tick[0]
+            scope["_reset_click_allowed"]()  # records the current input
+            seen["normal"] = scope["_reset_click_allowed"]()
+            tick[0] = 1_000 + 61_000
+            seen["after_idle"] = scope["_reset_click_allowed"]()
+
+        _run_floating_ui({"x": 27, "y": 298}, lambda: [FloatingPlacementTests.PRIMARY], body)
+        self.assertTrue(seen["normal"])
+        self.assertFalse(seen["after_idle"])
+
+
 if __name__ == "__main__":
     unittest.main()
