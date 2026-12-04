@@ -9209,25 +9209,33 @@ def _clamp_position(x: int, y: int, w: int = 220, h: int = 100) -> tuple[int, in
     return mx + max(20, mw - w - 40), my + 48
 
 
+def _display_extents(
+    monitors: list[MonitorInfo],
+) -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+    """(full bounds, work area) for each display."""
+    return [(monitor.bounds, monitor.work_bounds) for monitor in monitors]
+
+
 def _resolve_floating_anchor(
     x: int,
     y: int,
     w: int,
     h: int,
-    bounds: list[tuple[int, int, int, int]],
+    displays: list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]],
 ) -> tuple[int, int]:
     """Where the floating window goes for the position the user chose.
 
     The remembered position is kept as given while its top-left corner is on
-    some monitor, even if the window hangs past an edge. Only a position that
-    lies on no monitor (a display that is gone) is moved onto a visible one.
+    a connected display (the whole display, taskbar strip included), even if
+    the window hangs past an edge. Only a position on no display (a display
+    that is gone) is moved into the work area of the first one.
     """
-    for mx, my, mw, mh in bounds:
+    for (mx, my, mw, mh), _work in displays:
         if mx <= x < mx + mw and my <= y < my + mh:
             return x, y
-    if not bounds:
+    if not displays:
         return x, y
-    mx, my, mw, mh = bounds[0]
+    _bounds, (mx, my, mw, mh) = displays[0]
     return mx + max(20, mw - w - 40), my + 48
 
 
@@ -11090,7 +11098,6 @@ def run_ui() -> None:
         try:
             if state.get("panel_active") or state.get("dragging"):
                 return
-            root.update_idletasks()
             w, h = int(root.winfo_width()), int(root.winfo_height())
             if w <= 1 or h <= 1:
                 return
@@ -11911,10 +11918,17 @@ def run_ui() -> None:
             return root.winfo_x(), root.winfo_y()
         return int(x), int(y)
 
+    def _floating_extents() -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+        """Displays as of the last display change; enumerated only then."""
+        extents = state.get("display_extents")
+        if extents is None:
+            extents = _display_extents(_enumerate_monitors())
+            state["display_extents"] = extents
+        return extents
+
     def _floating_target(w: int, h: int) -> tuple[int, int]:
         x, y = _floating_anchor()
-        bounds = [monitor.work_bounds for monitor in _enumerate_monitors()]
-        return _resolve_floating_anchor(x, y, w, h, bounds)
+        return _resolve_floating_anchor(x, y, w, h, _floating_extents())
 
     def _restore_floating_geometry(monitors: list[MonitorInfo]) -> None:
         if state.get("floating_x") is None or state.get("floating_y") is None:
@@ -11941,6 +11955,7 @@ def run_ui() -> None:
         if not monitors:
             return
         state["monitor_signature"] = _runtime_monitor_signature(monitors)
+        state["display_extents"] = _display_extents(monitors)
 
         panel = None
         if state.get("display_mode") == DISPLAY_MODE_PANEL:
@@ -11992,11 +12007,6 @@ def run_ui() -> None:
         persist: bool = True,
     ) -> None:
         mode = mode if mode in (DISPLAY_MODE_FLOAT, DISPLAY_MODE_PANEL) else DISPLAY_MODE_FLOAT
-        if not state.get("panel_active"):
-            state["floating_x"] = root.winfo_x()
-            state["floating_y"] = root.winfo_y()
-            cfg["x"] = state["floating_x"]
-            cfg["y"] = state["floating_y"]
         state["display_mode"] = mode
         if monitor_device_value:
             state["monitor_device"] = monitor_device_value
@@ -15249,8 +15259,7 @@ def run_ui() -> None:
                 persist_shortcut_from_ui()
             persist_providers(refresh=False)
             if not state.get("panel_active"):
-                cfg["x"] = root.winfo_x()
-                cfg["y"] = root.winfo_y()
+                cfg["x"], cfg["y"] = _floating_anchor()
             save_config(cfg)
             state["settings_win"] = None
             win.withdraw()
@@ -16255,8 +16264,7 @@ def run_ui() -> None:
 
     def do_quit() -> None:
         if not state.get("panel_active"):
-            cfg["x"] = root.winfo_x()
-            cfg["y"] = root.winfo_y()
+            cfg["x"], cfg["y"] = _floating_anchor()
         cfg["font_size"] = int(state["font_size"])
         cfg["card_width"] = int(state["card_width"])
         cfg["card_height"] = state.get("card_height")
@@ -16396,8 +16404,8 @@ def run_ui() -> None:
         state["resize_active"] = False
         cfg["card_width"] = int(state["card_width"])
         cfg["card_height"] = state.get("card_height")
-        cfg["x"] = root.winfo_x()
-        cfg["y"] = root.winfo_y()
+        if not state.get("panel_active"):
+            cfg["x"], cfg["y"] = _floating_anchor()
         save_config(cfg)
         schedule_render(0)
 
@@ -16481,7 +16489,7 @@ def run_ui() -> None:
         # The remembered position is the one the user gave; only the placed
         # window is moved onto a visible monitor when its display is gone.
         state["floating_x"], state["floating_y"] = x, y
-        x, y = _resolve_floating_anchor(x, y, ww, wh, _screen_bounds())
+        x, y = _resolve_floating_anchor(x, y, ww, wh, _display_extents(_enumerate_monitors()))
     initial_geo = _tk_geometry(ww, wh, x, y)
     root.geometry(initial_geo)
     if bg_layer is not None and panel is None:

@@ -3892,15 +3892,22 @@ class FloatingPlacementTests(unittest.TestCase):
     def test_remembered_position_on_a_monitor_is_kept_as_given(self) -> None:
         # The float hangs past the right edge, but its corner is on the monitor.
         anchor = usage_float_module._resolve_floating_anchor(
-            1900, 300, 335, 230, [(0, 0, 1920, 1040)]
+            1900, 300, 335, 230, [((0, 0, 1920, 1080), (0, 0, 1920, 1040))]
         )
         self.assertEqual(anchor, (1900, 300))
+
+    def test_position_in_the_taskbar_strip_of_a_connected_display_is_kept(self) -> None:
+        # Top-left below the work area (taskbar) but still on the display.
+        anchor = usage_float_module._resolve_floating_anchor(
+            1000, 1050, 335, 230, [((0, 0, 1920, 1080), (0, 0, 1920, 1040))]
+        )
+        self.assertEqual(anchor, (1000, 1050))
 
     def test_position_on_no_monitor_is_placed_on_a_visible_one(self) -> None:
         # The display this position was on has gone, so the window is shown on
         # the remaining one; the remembered position itself is not changed here.
         anchor = usage_float_module._resolve_floating_anchor(
-            2100, 300, 335, 230, [(0, 0, 1920, 1040)]
+            2100, 300, 335, 230, [((0, 0, 1920, 1080), (0, 0, 1920, 1040))]
         )
         self.assertEqual(anchor, (1920 - 335 - 40, 48))
 
@@ -3935,6 +3942,62 @@ class FloatingPlacementTests(unittest.TestCase):
         self.assertEqual(seen["while_gone"], (off + 1920 - seen["card_width"] - 40, off + 48))
         self.assertEqual(seen["after_return"], (off + 2100, off + 300))
         self.assertEqual(seen["remembered"], (off + 2100, off + 300))
+
+    def test_switching_display_mode_keeps_the_remembered_position(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        seen: dict[str, object] = {}
+
+        def body(scope) -> None:
+            state = scope["state"]
+            root = scope["root"]
+            root.geometry("+500+500")  # displaced, as a gone display leaves it
+            root.update_idletasks()
+            scope["set_display_mode"](usage_float_module.DISPLAY_MODE_FLOAT, persist=False)
+            root.update_idletasks()
+            seen["remembered"] = (state["floating_x"], state["floating_y"])
+            seen["saved"] = (scope["cfg"]["x"], scope["cfg"]["y"])
+
+        _run_floating_ui({"x": 27, "y": 298}, lambda: [self.PRIMARY], body)
+        self.assertEqual(seen["remembered"], (27, 298))
+        self.assertEqual(seen["saved"], (27, 298))
+
+    def test_resize_while_displaced_saves_the_remembered_position(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        seen: dict[str, object] = {}
+
+        def body(scope) -> None:
+            root = scope["root"]
+            root.geometry("+500+500")  # displaced
+            root.update_idletasks()
+            scope["state"]["resize_active"] = True
+            scope["stop_resize"](None)
+            seen["saved"] = (scope["cfg"]["x"], scope["cfg"]["y"])
+
+        _run_floating_ui({"x": 27, "y": 298}, lambda: [self.PRIMARY], body)
+        self.assertEqual(seen["saved"], (27, 298))
+
+    def test_placement_check_does_not_enumerate_displays_when_nothing_moved(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        seen: dict[str, int] = {}
+        calls = [0]
+
+        def monitors():
+            calls[0] += 1
+            return [self.PRIMARY]
+
+        def body(scope) -> None:
+            root = scope["root"]
+            root.update_idletasks()
+            before = calls[0]
+            for _ in range(5):
+                scope["enforce_floating_placement"]()
+            seen["enumerations"] = calls[0] - before
+
+        _run_floating_ui({"x": 27, "y": 298}, monitors, body)
+        self.assertEqual(seen["enumerations"], 0)
 
     def test_window_moved_by_the_system_is_put_back_on_its_timer(self) -> None:
         if sys.platform != "win32":
