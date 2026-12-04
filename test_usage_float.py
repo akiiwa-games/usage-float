@@ -3965,59 +3965,5 @@ class FloatingPlacementTests(unittest.TestCase):
         self.assertEqual(seen["after"], (off + 27, off + 298))
 
 
-class WakeClickGuardTests(unittest.TestCase):
-    def _guard(self, tick: list[int]):
-        clock = [0.0]
-        guard = usage_float_module.WakeClickGuard(
-            read_tick=lambda: tick[0],
-            clock=lambda: clock[0],
-        )
-        return guard, clock
-
-    def test_click_straight_after_a_long_idle_is_ignored(self) -> None:
-        tick = [1_000]
-        guard, clock = self._guard(tick)
-        guard.note_input()
-        tick[0] = 1_000 + 61_000  # input came after a minute without any
-        clock[0] = 5.0
-        self.assertTrue(guard.blocks_reset_click())
-
-    def test_click_after_a_short_pause_is_honored(self) -> None:
-        tick = [1_000]
-        guard, clock = self._guard(tick)
-        guard.note_input()
-        tick[0] = 1_000 + 5_000
-        clock[0] = 5.0
-        self.assertFalse(guard.blocks_reset_click())
-
-    def test_guard_lapses_after_its_window(self) -> None:
-        tick = [1_000]
-        guard, clock = self._guard(tick)
-        guard.note_input()
-        tick[0] = 1_000 + 61_000
-        clock[0] = 0.0
-        self.assertTrue(guard.blocks_reset_click())
-        clock[0] = usage_float_module.WAKE_GUARD_S + 0.5
-        self.assertFalse(guard.blocks_reset_click())
-
-    def test_run_ui_refuses_a_reset_click_straight_after_idle(self) -> None:
-        if sys.platform != "win32":
-            self.skipTest("Windows only")
-        seen: dict[str, bool] = {}
-        tick = [1_000]
-
-        def body(scope) -> None:
-            guard = scope["wake_guard"]
-            guard._read_tick = lambda: tick[0]
-            scope["_reset_click_allowed"]()  # records the current input
-            seen["normal"] = scope["_reset_click_allowed"]()
-            tick[0] = 1_000 + 61_000
-            seen["after_idle"] = scope["_reset_click_allowed"]()
-
-        _run_floating_ui({"x": 27, "y": 298}, lambda: [FloatingPlacementTests.PRIMARY], body)
-        self.assertTrue(seen["normal"])
-        self.assertFalse(seen["after_idle"])
-
-
 if __name__ == "__main__":
     unittest.main()

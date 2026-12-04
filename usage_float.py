@@ -9231,69 +9231,8 @@ def _resolve_floating_anchor(
     return mx + max(20, mw - w - 40), my + 48
 
 
-# A press after this much input-free time may be the click that wakes the
-# screen. Displays power off after a period with no input, so the wake click
-# always follows at least that much idle time.
-WAKE_IDLE_MS = 60_000
-# After such an input, usage-number clicks are ignored for this long. This also
-# covers a wake by mouse movement followed by a click.
-WAKE_GUARD_S = 10.0
 # How often the floating window is checked against its remembered position.
 FLOAT_PLACEMENT_POLL_MS = 500
-
-
-def _tick_gap_ms(now: int, before: int) -> int:
-    """Milliseconds from ``before`` to ``now`` on the 32-bit tick clock."""
-    return (int(now) - int(before)) & 0xFFFFFFFF
-
-
-def _read_last_input_tick() -> int | None:
-    """Tick of the latest keyboard or mouse input, or None when unavailable."""
-    if sys.platform != "win32":
-        return None
-    try:
-        import ctypes
-
-        class LASTINPUTINFO(ctypes.Structure):
-            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-        info = LASTINPUTINFO()
-        info.cbSize = ctypes.sizeof(info)
-        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            return None
-        return int(info.dwTime)
-    except Exception:
-        return None
-
-
-class WakeClickGuard:
-    """Ignores usage-number clicks that come straight after a long idle time.
-
-    Feed it the input tick (``note_input``) often enough to see each input;
-    the idle gap before the newest input decides whether the guard arms.
-    """
-
-    def __init__(
-        self,
-        read_tick: Any = _read_last_input_tick,
-        clock: Any = time.monotonic,
-    ) -> None:
-        self._read_tick = read_tick
-        self._clock = clock
-        self._tick: int | None = None
-        self._armed_until = 0.0
-
-    def note_input(self) -> None:
-        tick = self._read_tick()
-        if tick is None or tick == self._tick:
-            return
-        if self._tick is not None and _tick_gap_ms(tick, self._tick) >= WAKE_IDLE_MS:
-            self._armed_until = self._clock() + WAKE_GUARD_S
-        self._tick = tick
-
-    def blocks_reset_click(self) -> bool:
-        self.note_input()
-        return self._clock() < self._armed_until
 
 
 def _hide_from_taskbar(root: Any) -> None:
@@ -11142,12 +11081,6 @@ def run_ui() -> None:
         elif provider_id in discover_codex_accounts():
             open_codex_reset_cards(provider_id)
 
-    wake_guard = WakeClickGuard()
-
-    def _reset_click_allowed() -> bool:
-        """False for the first clicks after the screen was woken from idle."""
-        return not wake_guard.blocks_reset_click()
-
     def enforce_floating_placement() -> None:
         """Move the floating window back to the position the user gave it.
 
@@ -11155,7 +11088,6 @@ def run_ui() -> None:
         window; nothing else put it back. Checked on a short timer.
         """
         try:
-            wake_guard.note_input()
             if state.get("panel_active") or state.get("dragging"):
                 return
             root.update_idletasks()
@@ -11182,7 +11114,7 @@ def run_ui() -> None:
                 refresh_async(force=True)
             else:
                 provider_id = reset_target_at_event(event)
-                if provider_id and _reset_click_allowed():
+                if provider_id:
                     open_reset_ui(provider_id)
         elif state["dragging"]:
             state["dragging"] = False
@@ -11204,7 +11136,7 @@ def run_ui() -> None:
             refresh_async(force=True)
         else:
             provider_id = reset_target_at_event(event)
-            if provider_id and _reset_click_allowed():
+            if provider_id:
                 open_reset_ui(provider_id)
 
     def shown_items() -> list[str]:
