@@ -171,7 +171,7 @@ APP_DIR = (
     if _OWN_FROZEN_BUILD
     else Path(__file__).resolve().parent
 )
-VERSION = "1.3.8"
+VERSION = "1.3.9"
 CLAUDE_HOME = Path(os.environ.get("CLAUDE_HOME", HOME / ".claude"))
 CLAUDE_HOME_2 = Path(os.environ.get("CLAUDE_HOME_2", HOME / ".claude-2"))
 # Default Codex uses ~/.codex, not an inherited worker session CODEX_HOME.
@@ -283,10 +283,17 @@ ANTIGRAVITY_WINDOW_ITEMS: dict[str, str] = {
     "3p-5h": "antigravity:3p-5h",
 }
 ANTIGRAVITY_DISPLAY_ITEMS: tuple[str, ...] = tuple(ANTIGRAVITY_WINDOW_ITEMS.values())
+OPENCODE_GO_WINDOW_ITEMS: dict[str, str] = {
+    "rolling": "opencode-go:5h",
+    "weekly": "opencode-go:7d",
+    "monthly": "opencode-go:30d",
+}
+OPENCODE_GO_DISPLAY_ITEMS: tuple[str, ...] = tuple(OPENCODE_GO_WINDOW_ITEMS.values())
 PROVIDER_DISPLAY_ITEMS: dict[str, tuple[str, ...]] = {
     "claude": CLAUDE_DISPLAY_ITEMS,
     "claude-2": ("claude-2:fable", "claude-2:7d", "claude-2:5h"),
     "antigravity": ANTIGRAVITY_DISPLAY_ITEMS,
+    "opencode-go": OPENCODE_GO_DISPLAY_ITEMS,
     **{
         account.provider_id: tuple(f"{account.provider_id}:{suffix}" for suffix in CODEX_WINDOW_SUFFIXES.values())
         for account in CODEX_ACCOUNTS
@@ -302,6 +309,7 @@ DEFAULT_PROVIDERS: tuple[str, ...] = (
     "grok",
     *CLAUDE_DISPLAY_ITEMS,
     *ANTIGRAVITY_DISPLAY_ITEMS,
+    *OPENCODE_GO_DISPLAY_ITEMS,
 )
 PROVIDER_LABELS: dict[str, str] = {
     "codex": "Codex",
@@ -320,7 +328,11 @@ PROVIDER_LABELS: dict[str, str] = {
     "claude-2:7d": "Claude 2 7d",
     "claude-2:5h": "Claude 2 5h",
     "pi": "Pi",
-    "opencode": "OpenCode",
+    "opencode": "OC",
+    "opencode-go": "OC Go",
+    "opencode-go:5h": "OC Go 5h",
+    "opencode-go:7d": "OC Go 7d",
+    "opencode-go:30d": "OC Go 30d",
     "antigravity": "Antigravity",
     "antigravity:gemini-weekly": "agy gemini 7d",
     "antigravity:gemini-5h": "agy gemini 5h",
@@ -4669,12 +4681,12 @@ def adopt_present_rows(cfg: dict[str, Any], present: Iterable[str], *, whole_acc
         saved.update(pid for col in columns if isinstance(col, (list, tuple)) for pid in col)
     joining = present
     if whole_accounts:
-        held = {_row_account(pid) for pid in saved if isinstance(pid, str)}
+        # A bare account entry does not hold its display items: adoption expands it into them
+        # (the saved columns then hold the items, each toggleable on its own).
+        held = {_row_account(pid) for pid in saved if isinstance(pid, str)
+                and pid in PROVIDER_DISPLAY_ITEMS.get(_row_account(pid), ())}
         joining = [pid for pid in present if _row_account(pid) not in held]
     if all(pid in saved for pid in joining):
-        return False
-    saved = set(_unique_provider_ids(list(saved)))
-    if all(pid in saved for pid in _unique_provider_ids(joining)):
         return False
     order, enabled, disabled = resolve_provider_config(
         cfg.get("providers"), cfg.get("disabled_providers"), cfg.get("provider_order"), present=joining,
@@ -4784,7 +4796,7 @@ def rows_of_no_kind(rows: Iterable[str]) -> list[str]:
     out: list[str] = []
     for row in dict.fromkeys(rows):
         account, sep, window = row.partition(":")
-        if row in ANTIGRAVITY_DISPLAY_ITEMS or row in _SINGLE_ROW_ACCOUNTS or row == "antigravity":
+        if row in ANTIGRAVITY_DISPLAY_ITEMS or row in OPENCODE_GO_DISPLAY_ITEMS or row in _SINGLE_ROW_ACCOUNTS or row in ("antigravity", "opencode-go"):
             continue
         if account in ("antigravity", *_SINGLE_ROW_ACCOUNTS):
             out.append(row)  # a window these accounts do not have
@@ -5603,7 +5615,92 @@ def codex_backend_info(provider_id: str = "codex") -> dict[str, str | None]:
     return {"backend_kind": None, "billing": None, "home": str(account.home)}
 
 
+_OPENCODE_GO_CRED_CACHE: tuple[float, str | None] | None = None
+
+
+def _opencode_go_credential_material() -> str | None:
+    """Material of the selected OpenCode Go credential (the `opencode` login first, then the
+    `opencode-go` key, then the auth.json key), for the shared cache's credential fingerprint.
+    The router's collector owns the Go reading; this copy only needs the same fingerprint so the
+    cached row is trusted here. The export's output holds every login and is never logged."""
+    global _OPENCODE_GO_CRED_CACHE
+    now = time.monotonic()
+    if _OPENCODE_GO_CRED_CACHE is not None and now - _OPENCODE_GO_CRED_CACHE[0] < 120:
+        return _OPENCODE_GO_CRED_CACHE[1]
+    org_pattern = re.compile(r'^(?:org|wrk)_[A-Za-z0-9]+$')
+
+    def material_of(integration_id: str, value: Any) -> str | None:
+        if not isinstance(value, dict):
+            return None
+        meta = value.get('metadata') if isinstance(value.get('metadata'), dict) else {}
+        server = str(meta.get('server') or 'https://opencode.ai/console')
+        if server.startswith('https://console.opencode.ai'):
+            server = 'https://opencode.ai/console' + server[len('https://console.opencode.ai'):]
+        if server.rstrip('/') != 'https://opencode.ai/console':
+            return None
+        if value.get('type') == 'key' and isinstance(value.get('key'), str) and value['key']:
+            return value['key']
+        org = meta.get('orgID')
+        if (value.get('type') == 'oauth' and integration_id == 'opencode'
+                and isinstance(value.get('access'), str) and value['access']
+                and isinstance(org, str) and org_pattern.match(org)):
+            return value['access']
+        return None
+
+    def export_materials() -> dict[str, str]:
+        found: dict[str, str] = {}
+        try:
+            import subscription_cli
+            argv = subscription_cli.cli_prefix('opencode') + ['auth', 'export', '--standalone']
+            code, stdout, _stderr = subscription_cli.run_process(argv, cwd=str(Path.home()), timeout=15)
+            text = stdout or ''
+        except Exception:
+            command = shutil.which('opencode')
+            if not command:
+                return found
+            try:
+                env = {**os.environ, 'NO_COLOR': '1'}
+                argv = (['cmd', '/c', command] if os.name == 'nt' and command.lower().endswith('.cmd')
+                        else [command]) + ['auth', 'export', '--standalone']
+                done = subprocess.run(argv, cwd=str(Path.home()), env=env, capture_output=True,
+                                      text=True, encoding='utf-8', errors='replace', timeout=15)
+                code, text = done.returncode, done.stdout or ''
+            except Exception:
+                return found
+        start = text.find('[')
+        entries = json.loads(text[start:]) if start >= 0 else None
+        if code == 0 and isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict) or not item.get('active'):
+                    continue
+                integration_id = str(item.get('integrationID') or '')
+                if integration_id in ('opencode', 'opencode-go') and integration_id not in found:
+                    material = material_of(integration_id, item.get('value'))
+                    if material:
+                        found[integration_id] = material
+        return found
+
+    materials = export_materials()
+    material = materials.get('opencode') or materials.get('opencode-go')
+    if material is None:
+        entry = read_opencode_auth().get('opencode-go')
+        if isinstance(entry, dict) and isinstance(entry.get('key'), str) and entry['key']:
+            material = entry['key']
+    _OPENCODE_GO_CRED_CACHE = (now, material)
+    return material
+
+
+def _opencode_go_credential_key() -> str | None:
+    material = _opencode_go_credential_material()
+    if not material:
+        return None
+    home = HOME / '.local' / 'share' / 'opencode'
+    return hashlib.sha256((str(home.resolve()) + '\0' + material).encode()).hexdigest()
+
+
 def provider_credential_key(provider_id: str) -> str | None:
+    if provider_id == "opencode-go":
+        return _opencode_go_credential_key()
     remote = claude_magpie_source(provider_id)
     if remote is not None:
         return remote.credential_key
@@ -7824,6 +7921,20 @@ def _display_metered_usd(provider: ProviderUsage) -> ProviderUsage:
         usage_details=details,
     )
 
+def _opencode_go_window_summary(provider: ProviderUsage, window: UsageWindow) -> str | None:
+    """The Go window's remaining dollars against its limit, from the collector's reported limits.
+    A reading without limits (the percent-only fallback) keeps the percent display."""
+    if provider.provider_id != "opencode-go" or window.used_pct is None:
+        return None
+    details = provider.usage_details if isinstance(provider.usage_details, dict) else {}
+    limits = details.get("limits_usd") if isinstance(details, dict) else None
+    limit = limits.get(window.id) if isinstance(limits, dict) else None
+    if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit <= 0:
+        return None
+    remaining = float(limit) * (1 - window.used_pct / 100)
+    return format_usd_amount(remaining)
+
+
 def _pi_agent_home() -> Path:
     return Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent")
 
@@ -7992,6 +8103,10 @@ def provider_available(provider_id: str) -> bool:
         return read_pi_codex_auth()[0] is not None
     if provider_id == "opencode":
         return bool(read_opencode_auth())
+    if provider_id == "opencode-go":
+        # The Go reading comes from AgentCompass's collector into the shared cache; this copy
+        # has no Go fetcher of its own, so a cached row is the credential's proof here.
+        return cache_get_provider("opencode-go") is not None
     if provider_id == "antigravity":
         return find_antigravity_cli() is not None
     return False
@@ -8016,6 +8131,10 @@ def discovered_default_providers() -> list[str]:
     if read_pi_codex_auth()[0] is not None and pi_linked_codex_provider() is None:
         if "pi" not in items:
             items.append("pi")
+    if cache_get_provider("opencode-go") is not None:
+        for sub in PROVIDER_DISPLAY_ITEMS["opencode-go"]:
+            if sub not in items:
+                items.append(sub)
     return items
 
 
@@ -8134,6 +8253,15 @@ def refresh_local_activity(output: Path | None = None, now: float | None = None)
     if grok_count > 0:
         active_workers["grok"] = {"count": grok_count}
 
+    go_count = paseo_counts.get("opencode-go", 0)
+    accounts["opencode-go"] = {
+        "state": "active" if go_count > 0 else "idle",
+        "source": "usage-float",
+        "observed_at": iso_now,
+    }
+    if go_count > 0:
+        active_workers["opencode-go"] = {"count": go_count}
+
     pi_home = _pi_agent_home()
     if pi_home.is_dir() or paseo_counts.get("pi", 0) > 0:
         pi_count = max(paseo_counts.get("pi", 0), _recent_files(pi_home / "sessions", ".jsonl"))
@@ -8215,6 +8343,7 @@ def provider_poll_seconds(provider_id: str) -> int:
             *discover_metered_usd_accounts(),
             'pi',
             'opencode',
+            'opencode-go',
             'grok',
             'antigravity',
         }
@@ -8359,6 +8488,11 @@ def collect_local_usage(providers: list[str], *, force: bool = False) -> list[Pr
                     item = fetch_metered_usd_usage(pid)
                 elif pid == 'antigravity':
                     item = fetch_antigravity_usage()
+                elif pid == 'opencode-go':
+                    # The router's collector owns the Go reading; this copy has no Go fetcher
+                    # and only displays the shared cache row, however stale it is.
+                    item = cached or ProviderUsage(provider_id=pid, display_name='OC Go',
+                                                  available=False, stale=True, error='更新失败')
                 else:
                     continue
                 details = item.usage_details if isinstance(item.usage_details, dict) else {}
@@ -8454,6 +8588,8 @@ def display_item(row: DisplayRow) -> str | None:
     """
     if row.provider_id == "antigravity":
         return ANTIGRAVITY_WINDOW_ITEMS.get(row.window_id)
+    if row.provider_id == "opencode-go":
+        return OPENCODE_GO_WINDOW_ITEMS.get(row.window_id)
     if is_codex_account(row.provider_id):
         suffix = CODEX_WINDOW_SUFFIXES.get(row.window_id)
         return f"{row.provider_id}:{suffix}" if suffix else None
@@ -8610,6 +8746,8 @@ def iter_display_rows(
             position = min(positions)
         elif item in rank:
             position = rank[item]
+        elif row.provider_id in rank:
+            position = rank[row.provider_id]  # a saved bare account entry shows all its windows
         else:
             continue
         ranked.append((position, row))
@@ -8701,7 +8839,7 @@ def _expand_display_rows(providers: list[ProviderUsage]) -> list[DisplayRow]:
                         title=title,
                         used_pct=used_pct,
                         resets_at=refill or resets_at,
-                        summary=p.summary if not multi else None,
+                        summary=_opencode_go_window_summary(p, w) or (p.summary if not multi else None),
                         provider_id=p.provider_id,
                         window_id=w.id,
                         accounts=w.accounts,

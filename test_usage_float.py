@@ -1256,7 +1256,7 @@ class AntigravityUsageTests(unittest.TestCase):
     def test_individual_toggles_and_interleaved_order_survive_reload(self) -> None:
         items = list(usage_float_module.ANTIGRAVITY_DISPLAY_ITEMS)
         enabled = [items[3], "codex:5h", items[0]]
-        order = [*enabled, items[1], items[2], *[pid for pid in DEFAULT_PROVIDERS if pid not in ["codex:5h", *items]]]
+        order = [*enabled, items[1], items[2], *[pid for pid in DEFAULT_PROVIDERS if pid not in ["codex:5h", *items, *usage_float_module.OPENCODE_GO_DISPLAY_ITEMS]]]
         disabled = [pid for pid in order if pid not in enabled]
         with TemporaryDirectory() as directory, patch.object(
             usage_float_module, "CONFIG_PATH", Path(directory) / "config.json"
@@ -1514,6 +1514,136 @@ class MeteredUsdUsageTests(unittest.TestCase):
             self.assertEqual(usage_float_module.format_metered_usd(2.65, 200), "used $2.65 / $200")
         finally:
             usage_float_module._ACTIVE_LANGUAGE = previous
+
+    def test_opencode_go_windows_show_remaining_dollars(self) -> None:
+        previous = usage_float_module._ACTIVE_LANGUAGE
+        usage_float_module._ACTIVE_LANGUAGE = "zh"
+        try:
+            provider = usage_float_module.ProviderUsage(
+                "opencode-go", "OC Go", plan_label="Go", billing="subscription",
+                windows=[
+                    usage_float_module.UsageWindow("rolling", "5h", 25.0),
+                    usage_float_module.UsageWindow("weekly", "7d", 10.0),
+                    usage_float_module.UsageWindow("monthly", "30d", 0.0),
+                ],
+                usage_details={"limits_usd": {"rolling": 12.0, "weekly": 30.0, "monthly": 60.0}},
+            )
+            rows = usage_float_module._expand_display_rows([provider])
+            by_window = {row.window_id: row for row in rows}
+            self.assertEqual(by_window["rolling"].summary, "$9")
+            self.assertEqual(by_window["weekly"].summary, "$27")
+            self.assertEqual(by_window["monthly"].summary, "$60")
+            self.assertTrue(all(row.title.startswith("oc go") for row in rows))
+        finally:
+            usage_float_module._ACTIVE_LANGUAGE = previous
+
+    def test_opencode_go_windows_toggle_as_distinct_settings_blocks(self) -> None:
+        provider = usage_float_module.ProviderUsage(
+            "opencode-go", "OC Go", plan_label="Go", billing="subscription",
+            windows=[
+                usage_float_module.UsageWindow("rolling", "5h", 25.0),
+                usage_float_module.UsageWindow("weekly", "7d", 10.0),
+                usage_float_module.UsageWindow("monthly", "30d", 0.0),
+            ],
+            usage_details={"limits_usd": {"rolling": 12.0, "weekly": 30.0, "monthly": 60.0}},
+        )
+        only_week = usage_float_module.iter_display_rows([provider], ["opencode-go:7d"])
+        self.assertEqual([row.window_id for row in only_week], ["weekly"])
+        bare = usage_float_module.iter_display_rows([provider], ["opencode-go"])
+        self.assertEqual([row.window_id for row in bare], ["rolling", "weekly", "monthly"])
+        self.assertEqual(
+            usage_float_module.provider_rows("opencode-go"),
+            ("opencode-go:5h", "opencode-go:7d", "opencode-go:30d"),
+        )
+
+    def test_opencode_go_bare_saved_entry_expands_to_window_blocks(self) -> None:
+        cfg = {
+            "providers": ["opencode-go"],
+            "provider_order": ["opencode-go"],
+            "disabled_providers": [],
+            "provider_columns": [["opencode-go"], []],
+        }
+        changed = usage_float_module.adopt_present_rows(
+            cfg, list(usage_float_module.OPENCODE_GO_DISPLAY_ITEMS), whole_accounts=True)
+        self.assertTrue(changed)
+        self.assertEqual(cfg["providers"], list(usage_float_module.OPENCODE_GO_DISPLAY_ITEMS))
+        flat = [pid for col in cfg["provider_columns"] for pid in col]
+        self.assertEqual(sorted(flat), sorted(usage_float_module.OPENCODE_GO_DISPLAY_ITEMS))
+        # A second adoption is a no-op once the blocks are saved.
+        self.assertFalse(usage_float_module.adopt_present_rows(
+            cfg, list(usage_float_module.OPENCODE_GO_DISPLAY_ITEMS), whole_accounts=True))
+
+    def test_opencode_go_rows_survive_save_and_reload_with_one_off(self) -> None:
+        self.assertEqual(
+            usage_float_module.rows_of_no_kind(
+                ["opencode-go", "opencode-go:5h", "opencode-go:7d", "opencode-go:30d", "opencode-go:9d"]),
+            ["opencode-go:9d"],
+        )
+        cfg = {
+            "providers": ["opencode-go:5h", "opencode-go:30d"],
+            "provider_order": ["opencode-go:5h", "opencode-go:7d", "opencode-go:30d"],
+            "disabled_providers": ["opencode-go:7d"],
+            "provider_columns": [["opencode-go:5h", "opencode-go:7d", "opencode-go:30d"], []],
+        }
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "config.json"
+            with patch.object(usage_float_module, "CONFIG_PATH", target):
+                usage_float_module.save_config(dict(cfg))
+                loaded = usage_float_module.load_config()
+        self.assertEqual([pid for pid in loaded["providers"] if "opencode" in pid],
+                         ["opencode-go:5h", "opencode-go:30d"])
+        self.assertEqual([pid for pid in loaded["disabled_providers"] if "opencode" in pid],
+                         ["opencode-go:7d"])
+
+    def test_opencode_go_without_limits_keeps_percent_display(self) -> None:
+        provider = usage_float_module.ProviderUsage(
+            "opencode-go", "OC Go", plan_label="Go", billing="subscription",
+            windows=[usage_float_module.UsageWindow("rolling", "5h", 40.0)],
+            usage_details={},
+        )
+        rows = usage_float_module._expand_display_rows([provider])
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0].summary)
+
+    def test_opencode_go_credential_key_shares_the_collectors_digest(self) -> None:
+        import hashlib
+        home = usage_float_module.HOME / ".local" / "share" / "opencode"
+        expected = hashlib.sha256((str(home.resolve()) + "\0" + "tok").encode()).hexdigest()
+        with patch.object(usage_float_module, "_opencode_go_credential_material", return_value="tok"):
+            self.assertEqual(usage_float_module.provider_credential_key("opencode-go"), expected)
+        with patch.object(usage_float_module, "_opencode_go_credential_material", return_value=None):
+            self.assertIsNone(usage_float_module.provider_credential_key("opencode-go"))
+
+    def test_opencode_go_stale_shared_row_survives_a_forced_collect(self) -> None:
+        import hashlib
+        home = usage_float_module.HOME / ".local" / "share" / "opencode"
+        key = hashlib.sha256((str(home.resolve()) + "\0" + "tok").encode()).hexdigest()
+        row = {"provider_id": "opencode-go", "display_name": "OC Go", "plan_label": "Go",
+               "available": True, "stale": False, "error": None, "summary": None,
+               "credential_key": key, "billing": "subscription",
+               "usage_details": {"limits_usd": {"rolling": 12.0}},
+               "windows": [{"id": "rolling", "label": "5h", "used_pct": 25.0, "resets_at": None}],
+               "fetched_at": "2026-12-11T00:00:00+00:00", "reset_block": None}
+        with TemporaryDirectory() as directory:
+            cache = Path(directory) / "usage-cache.json"
+            cache.write_text(json.dumps({"providers": {"opencode-go": row}}), encoding="utf-8")
+            with patch.object(usage_float_module, "CACHE_PATH", cache), \
+                 patch.object(usage_float_module, "_opencode_go_credential_material", return_value="tok"):
+                got = usage_float_module.collect_local_usage(["opencode-go"], force=True)
+        self.assertEqual([p.provider_id for p in got], ["opencode-go"])
+        self.assertTrue(got[0].windows)
+
+    def test_opencode_go_availability_follows_the_shared_cache_row(self) -> None:
+        with patch.object(usage_float_module, "cache_get_provider", return_value=None):
+            self.assertFalse(usage_float_module.provider_available("opencode-go"))
+            self.assertNotIn("opencode-go", usage_float_module.discovered_default_providers())
+        with patch.object(usage_float_module, "cache_get_provider", return_value=object()):
+            self.assertTrue(usage_float_module.provider_available("opencode-go"))
+            discovered = usage_float_module.discovered_default_providers()
+            self.assertIn("opencode-go:5h", discovered)
+            self.assertIn("opencode-go:7d", discovered)
+            self.assertIn("opencode-go:30d", discovered)
+            self.assertNotIn("opencode-go", discovered)
 
     def test_old_settings_do_not_block_startup_and_save_clears_them(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -1854,7 +1984,7 @@ class ProviderConfigTests(unittest.TestCase):
         # Saved rows in their order, then the rows discovery names.
         self.assertEqual(
             [row["id"] for row in rows],
-            ["grok", "codex:7d", "codex:5h", "claude:fable", "claude:7d", "claude:5h", "codex-2:7d", "codex-2:5h", *usage_float_module.ANTIGRAVITY_DISPLAY_ITEMS],
+            ["grok", "codex:7d", "codex:5h", "claude:fable", "claude:7d", "claude:5h", "codex-2:7d", "codex-2:5h", *usage_float_module.ANTIGRAVITY_DISPLAY_ITEMS, *usage_float_module.OPENCODE_GO_DISPLAY_ITEMS],
         )
         self.assertEqual(rows[0]["label"], "Grok")
         self.assertEqual(rows[1]["label"], "Codex 7d")
