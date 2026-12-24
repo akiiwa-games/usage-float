@@ -577,7 +577,8 @@ WALLPAPER_FIRST_FRAME_SETTLE_SECONDS = 0.18
 WALLPAPER_VIDEO_PREROLL_MS = 120
 WALLPAPER_DIR_WEIGHT_DEFAULT = 10
 WALLPAPER_DIR_WEIGHT_MIN = 0
-WALLPAPER_DIR_WEIGHT_MAX = 100
+WALLPAPER_DIR_WEIGHT_MAX = 1_000_000
+WALLPAPER_DIR_WEIGHT_SPINBOX_WIDTH = 8
 WALLPAPER_DIR_DEPTH_DEFAULT = 1
 WALLPAPER_DIR_DEPTH_MIN = 0
 WALLPAPER_DIR_DEPTH_MAX = 8
@@ -14378,7 +14379,7 @@ def run_ui() -> None:
                 font=settings_font_section,
                 anchor="w",
             ).pack(side="left")
-            detail(weights_list_card, _tr("10 为默认基准，20 约为两倍概率，0 表示禁用首选；直接读取缓存索引，不重复全盘扫描。", '10 is the default; 20 doubles the chance; 0 disables preference. Uses the cached index without scanning again.'))
+            detail(weights_list_card, _tr("范围 0–1000000；10 为默认基准，20 约为两倍概率，0 表示禁用首选；直接读取缓存索引，不重复全盘扫描。", 'Range 0–1000000; 10 is the default; 20 doubles the chance; 0 disables preference. Uses the cached index without scanning again.'))
 
             weight_list_frame = tk.Frame(
                 weights_list_card,
@@ -14633,7 +14634,7 @@ def run_ui() -> None:
                         row,
                         from_=WALLPAPER_DIR_WEIGHT_MIN,
                         to=WALLPAPER_DIR_WEIGHT_MAX,
-                        width=5,
+                        width=WALLPAPER_DIR_WEIGHT_SPINBOX_WIDTH,
                         textvariable=variable,
                         command=lambda k=key, v=variable: apply_directory_weight(k, v),
                         font=settings_font,

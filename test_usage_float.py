@@ -16,6 +16,9 @@ from usage_float import (
     DEFAULT_PROVIDERS,
     MonitorInfo,
     TEXT_OPACITY_DEFAULT,
+    WALLPAPER_DIR_WEIGHT_MAX,
+    WALLPAPER_DIR_WEIGHT_MIN,
+    WALLPAPER_DIR_WEIGHT_SPINBOX_WIDTH,
     WALLPAPER_RANDOM_MODE_DIRECTORY,
     WALLPAPER_RANDOM_MODE_GLOBAL,
     _DoubleCtrlDetector,
@@ -37,6 +40,7 @@ from usage_float import (
     _install_windows_file_drop,
     _monitor_label,
     _merge_wallpaper_weight_values,
+    _normalize_wallpaper_weights,
     _normalize_wallpaper_folders,
     _normalize_wallpaper_disabled_folders,
     _other_shortcut_key_down,
@@ -477,6 +481,75 @@ class WallpaperBackendTests(unittest.TestCase):
 
         self.assertEqual(committed[key], 37)
         self.assertEqual(invalid[key], 37)
+
+    def test_large_directory_weights_are_kept_and_clamped_at_one_million(self) -> None:
+        keys = [_wallpaper_path_key(Path("weights") / name) for name in ("a", "b", "c", "d", "e")]
+        large = {keys[0]: 500, keys[1]: 50000, keys[2]: 1000000}
+
+        self.assertEqual(_normalize_wallpaper_weights(large), large)
+        self.assertEqual(
+            _merge_wallpaper_weight_values({}, {k: str(v) for k, v in large.items()}),
+            large,
+        )
+
+        clamped = _merge_wallpaper_weight_values(
+            large,
+            {keys[3]: "-5", keys[4]: "1000001"},
+        )
+        self.assertEqual(clamped[keys[3]], 0)
+        self.assertEqual(clamped[keys[4]], 1_000_000)
+        for key, weight in large.items():
+            self.assertEqual(clamped[key], weight)
+        self.assertEqual(
+            _normalize_wallpaper_weights({keys[3]: -1, keys[4]: 5_000_000}),
+            {keys[3]: 0, keys[4]: 1_000_000},
+        )
+
+    def test_large_directory_weight_wins_the_weighted_draw(self) -> None:
+        files = [Path("big") / "big.png", Path("small") / "small.png"]
+        weights = {
+            _wallpaper_path_key(Path("big")): 1_000_000,
+            _wallpaper_path_key(Path("small")): 10,
+        }
+
+        # A draw at 105 lands in "big" only when its weight exceeds 105.
+        ordered, _start = _randomize_wallpaper_session(
+            files,
+            self.FixedRandom("big.png", percent=105),
+            folder_weights=weights,
+            random_mode=WALLPAPER_RANDOM_MODE_DIRECTORY,
+        )
+
+        self.assertEqual({path.parent.name for path in ordered}, {"big"})
+
+    def test_weight_spinbox_holds_one_million_without_scientific_notation(self) -> None:
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            variable = tk.StringVar(root, value="10")
+            spinbox = tk.Spinbox(
+                root,
+                from_=WALLPAPER_DIR_WEIGHT_MIN,
+                to=WALLPAPER_DIR_WEIGHT_MAX,
+                width=WALLPAPER_DIR_WEIGHT_SPINBOX_WIDTH,
+                textvariable=variable,
+            )
+            self.assertGreaterEqual(int(spinbox.cget("width")), 7)
+            self.assertEqual(float(spinbox.cget("to")), 1_000_000)
+            for value in ("50000", "1000000"):
+                variable.set(value)
+                root.update_idletasks()
+                self.assertEqual(spinbox.get(), value)
+                self.assertNotIn("e", spinbox.get().lower())
+            spinbox.invoke("buttonup")
+            self.assertEqual(spinbox.get(), "1000000")
+        finally:
+            root.destroy()
 
     def test_close_commits_weights_before_other_settings_handlers(self) -> None:
         calls: list[str] = []
