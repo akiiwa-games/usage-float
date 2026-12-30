@@ -5672,9 +5672,11 @@ def claude_magpie_source(provider_id: str):
     paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
     cache_key = (
         provider_id,
+        str(HOME),
         str(home),
         str(CACHE_PATH),
         str(paseo_path),
+        _uf_file_stamp(home / "usage-float.json"),
         _uf_file_stamp(home / "settings.json"),
         _uf_file_stamp(paseo_path),
         _uf_file_stamp(CACHE_PATH),
