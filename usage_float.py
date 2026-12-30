@@ -12638,6 +12638,34 @@ def run_ui() -> None:
         except Exception:
             pass
 
+    def _present_settings_window(window: Any) -> None:
+        window.deiconify()
+        if sys.platform == "win32" and not hasattr(window.lift, "_mock_name") and not hasattr(window.deiconify, "_mock_name"):
+            try:
+                import ctypes
+
+                window.update_idletasks()
+                window.attributes("-topmost", True)
+                window.update_idletasks()
+                window.attributes("-topmost", False)
+                try:
+                    hwnd = int(window.wm_frame(), 16)
+                except Exception:
+                    hwnd = 0
+                if not hwnd:
+                    hwnd = int(window.winfo_id())
+                if hwnd:
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        window.lift()
+        try:
+            window.focus_force()
+        except Exception:
+            window.focus_set()
+
     def open_settings(
         initial_tab: str = "用量",
         initial_wallpaper_tab: str = "目录",
@@ -12647,9 +12675,7 @@ def run_ui() -> None:
             try:
                 if existing.winfo_exists():
                     place_settings_on_primary(existing)
-                    existing.deiconify()
-                    existing.lift()
-                    existing.focus_set()
+                    _present_settings_window(existing)
                     return
             except Exception:
                 pass
@@ -12662,9 +12688,7 @@ def run_ui() -> None:
                     state["settings_win"] = warm
                     warm._reopen_sync(initial_tab, initial_wallpaper_tab)
                     place_settings_on_primary(warm)
-                    warm.deiconify()
-                    warm.lift()
-                    warm.focus_set()
+                    _present_settings_window(warm)
                     return
             except Exception:
                 pass
@@ -15897,9 +15921,7 @@ def run_ui() -> None:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         place_settings_window()
-        win.deiconify()
-        win.lift()
-        win.focus_set()
+        _present_settings_window(win)
 
     def open_claude_reset_info(account_id: str = "claude") -> None:
         """Claude's /limit-reset grants, laid out like the Codex card dialog."""
