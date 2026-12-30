@@ -355,6 +355,30 @@ def _uf_file_stamp(path: Path) -> tuple[int, int] | None:
         return None
 
 
+def _opencode_file_stamp(path: Path) -> tuple[int, int, bytes] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    size = st.st_size
+    try:
+        if size <= 4 * 1024 * 1024:
+            digest = hashlib.blake2b(path.read_bytes(), digest_size=16).digest()
+        else:
+            # Large SQLite DB/WAL: header covers SQLite change counter (bytes 24..28)
+            # and version-valid-for (bytes 92..96) without reading the whole file.
+            with path.open("rb") as fh:
+                head = fh.read(128)
+                tail = b""
+                if size > 128:
+                    fh.seek(max(0, size - 128))
+                    tail = fh.read(128)
+            digest = hashlib.blake2b(head + tail, digest_size=16).digest()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, size, digest)
+
+
 _PASEO_PROVIDERS_CACHE: tuple[tuple[str, tuple[int, int] | None], dict[str, dict[str, Any]]] | None = None
 _CLAUDE_HOMES_CACHE: tuple[tuple, dict[str, Path]] | None = None
 _CODEX_ACCOUNTS_CACHE: tuple[tuple, dict[str, CodexAccount]] | None = None
@@ -5763,11 +5787,11 @@ def _opencode_go_credential_material() -> str | None:
         os.environ.get('OPENCODE_DB_PATH', ''),
         os.environ.get('XDG_DATA_HOME', ''),
         os.environ.get('PATH', ''),
-        _uf_file_stamp(db_path),
-        _uf_file_stamp(Path(str(db_path) + '-wal')),
-        _uf_file_stamp(Path(str(db_path) + '-shm')),
-        _uf_file_stamp(auth_path),
-        _uf_file_stamp(default_auth),
+        _opencode_file_stamp(db_path),
+        _opencode_file_stamp(Path(str(db_path) + '-wal')),
+        _opencode_file_stamp(Path(str(db_path) + '-shm')),
+        _opencode_file_stamp(auth_path),
+        _opencode_file_stamp(default_auth),
     )
     now = time.monotonic()
     if not mocked_sub and _OPENCODE_GO_CRED_CACHE is not None:
@@ -5859,6 +5883,7 @@ def _opencode_go_credential_material() -> str | None:
     materials: dict[str, str] = {}
     if not mocked_sub:
         from_db, materials = db_materials()
+    db_failed = db_path.is_file() and not from_db
     if not from_db:
         materials = export_materials()
     material = materials.get('opencode') or materials.get('opencode-go')
@@ -5874,7 +5899,10 @@ def _opencode_go_credential_material() -> str | None:
             except Exception:
                 continue
     if not mocked_sub:
-        _OPENCODE_GO_CRED_CACHE = (stamp, now, from_db, material)
+        if db_failed:
+            _OPENCODE_GO_CRED_CACHE = None
+        else:
+            _OPENCODE_GO_CRED_CACHE = (stamp, now, from_db, material)
     return material
 
 
@@ -11704,14 +11732,17 @@ def run_ui() -> None:
         items = state.get("panel_items") or []
         if state.get("panel_structure") == structure and len(items) == len(rows):
             try:
+                reset_targets: list[tuple[tk.Misc, str]] = []
+                detail_targets: list[tuple[tk.Misc, str]] = []
                 for dr, presentation, item in zip(rows, presentations, items):
                     pct_text, value_text, value_color, value_font, meta_text = presentation
+                    tile = item["tile"]
                     title_label = item["title"]
                     value_label = item["value"]
                     meta_label = item["meta"]
                     if not all(
                         widget.winfo_exists()
-                        for widget in (title_label, value_label, meta_label)
+                        for widget in (tile, title_label, value_label, meta_label)
                     ):
                         raise tk.TclError("stale panel widget cache")
                     title_label.configure(text=dr.title)
@@ -11736,8 +11767,14 @@ def run_ui() -> None:
                     if pct_text and bar is not None and bar.winfo_exists():
                         _set_panel_bar(bar, dr, value_color)
                         _paint_panel_bar(bar)
-                register_reset_click_targets(list(state.get("panel_reset_targets") or ()))
-                state["detail_targets"] = list(state.get("panel_detail_targets") or ())
+                    if pct_text and row_opens_reset_ui(dr):
+                        reset_targets.append((value_label, reset_target_id(dr)))
+                    if dr.detail:
+                        detail_targets.append((tile, dr.detail))
+                state["panel_reset_targets"] = list(reset_targets)
+                state["panel_detail_targets"] = list(detail_targets)
+                register_reset_click_targets(reset_targets)
+                state["detail_targets"] = detail_targets
                 # Nothing was removed or remapped: Tk paints the changed values
                 # together after this callback, so the panel never exposes an
                 # intermediate all-black frame during automatic refresh.
@@ -11867,6 +11904,7 @@ def run_ui() -> None:
 
             panel_items.append(
                 {
+                    "tile": tile,
                     "title": title_label,
                     "value": value_label,
                     "meta": meta_label,
@@ -11935,13 +11973,24 @@ def run_ui() -> None:
         display_rows = iter_display_rows(providers, shown_items())
         zero_adv = max(4, int(font_main.measure("0") or 7))
         right_texts = [_right_text(dr) for dr in display_rows]
-        modes = tuple("extra" if (extra and not pct_t) else "pct" for pct_t, _time_t, extra in right_texts)
+        modes = tuple(
+            "extra"
+            if (extra and not pct_t)
+            else (
+                "summary"
+                if (pct_t and not time_t and len(pct_t) > 6 and not pct_t.rstrip().endswith("%"))
+                else "pct"
+            )
+            for pct_t, time_t, extra in right_texts
+        )
         structure = (modes, ui_bg)
         float_items = state.get("float_items") or []
 
-        def _clip_title(compact_title: str, pct_t: str, is_extra: bool) -> str:
-            if is_extra:
+        def _clip_title(compact_title: str, pct_t: str, mode: str) -> str:
+            if mode == "extra":
                 rw = zero_adv * 10 + 12
+            elif mode == "summary":
+                rw = int(font_main.measure(pct_t or "") or 0) + 10
             else:
                 rw = zero_adv * (6 + max(4, len(pct_t or ""))) + 16
             max_left = max(40, content_w - rw - 4)
@@ -11964,7 +12013,23 @@ def run_ui() -> None:
                     if mode == "extra":
                         color = RED if dr.failed else FG
                         item["extra"].configure(text=extra, fg=color, bg=ui_bg, font=font_main)
-                        item["left"].configure(text=_clip_title(compact_title, pct_t, True), fg=FG_LABEL, bg=ui_bg, font=font_main)
+                        item["left"].configure(text=_clip_title(compact_title, pct_t, mode), fg=FG_LABEL, bg=ui_bg, font=font_main)
+                    elif mode == "summary":
+                        pct_lbl = item["pct"]
+                        pct_lbl.configure(
+                            text=pct_t or "",
+                            fg=tone_color(dr.used_pct or 0) if pct_t else FG_MUTED,
+                            bg=ui_bg,
+                            font=font_main,
+                            width=0,
+                            bd=0,
+                            padx=0,
+                        )
+                        item["left"].configure(text=_clip_title(compact_title, pct_t, mode), fg=FG_LABEL, bg=ui_bg, font=font_main, bd=0, padx=0)
+                        if pct_t and row_opens_reset_ui(dr):
+                            reset_targets.append((pct_lbl, reset_target_id(dr)))
+                        if dr.detail:
+                            detail_targets.append((item["row"], dr.detail))
                     else:
                         item["time"].configure(text=time_t or "", fg=FG_LABEL, bg=ui_bg, font=font_main)
                         pct_lbl = item["pct"]
@@ -11975,7 +12040,7 @@ def run_ui() -> None:
                             font=font_main,
                             width=max(4, len(pct_t or "")),
                         )
-                        item["left"].configure(text=_clip_title(compact_title, pct_t, False), fg=FG_LABEL, bg=ui_bg, font=font_main)
+                        item["left"].configure(text=_clip_title(compact_title, pct_t, mode), fg=FG_LABEL, bg=ui_bg, font=font_main)
                         if pct_t and row_opens_reset_ui(dr):
                             reset_targets.append((pct_lbl, reset_target_id(dr)))
                         if dr.detail:
@@ -12001,7 +12066,7 @@ def run_ui() -> None:
             row.pack_propagate(False)
 
             right_box = tk.Frame(row, bg=ui_bg)
-            right_box.pack(side="right", padx=(8, 0))
+            right_box.pack(side="right", padx=(4 if mode == "summary" else 8, 0))
             item: dict[str, Any] = {"row": row, "right_box": right_box}
 
             if mode == "extra":
@@ -12018,6 +12083,28 @@ def run_ui() -> None:
                 s.pack(side="right")
                 bind_drag(s)
                 item["extra"] = s
+            elif mode == "summary":
+                t = tk.Label(right_box, text="", fg=FG_LABEL, bg=ui_bg, font=font_main)
+                pct_lbl = tk.Label(
+                    right_box,
+                    text=pct_t or "",
+                    fg=tone_color(dr.used_pct or 0) if pct_t else FG_MUTED,
+                    bg=ui_bg,
+                    font=font_main,
+                    anchor="e",
+                    justify="right",
+                    width=0,
+                    bd=0,
+                    padx=0,
+                )
+                pct_lbl.pack(side="right")
+                bind_drag(pct_lbl)
+                item["time"] = t
+                item["pct"] = pct_lbl
+                if pct_t and row_opens_reset_ui(dr):
+                    reset_targets.append((pct_lbl, reset_target_id(dr)))
+                if dr.detail:
+                    detail_targets.append((row, dr.detail))
             else:
                 t = tk.Label(
                     right_box,
@@ -12052,12 +12139,14 @@ def run_ui() -> None:
 
             left = tk.Label(
                 row,
-                text=_clip_title(compact_title, pct_t, mode == "extra"),
+                text=_clip_title(compact_title, pct_t, mode),
                 fg=FG_LABEL,
                 bg=ui_bg,
                 font=font_main,
                 anchor="w",
                 justify="left",
+                bd=0 if mode == "summary" else 2,
+                padx=0 if mode == "summary" else 1,
             )
             left.pack(side="left", fill="x", expand=True)
             item["left"] = left
@@ -12645,9 +12734,14 @@ def run_ui() -> None:
                 import ctypes
 
                 window.update_idletasks()
-                window.attributes("-topmost", True)
-                window.update_idletasks()
-                window.attributes("-topmost", False)
+                topmost_set = False
+                try:
+                    window.attributes("-topmost", True)
+                    topmost_set = True
+                    window.update_idletasks()
+                finally:
+                    if topmost_set:
+                        window.attributes("-topmost", False)
                 try:
                     hwnd = int(window.wm_frame(), 16)
                 except Exception:
@@ -14093,6 +14187,7 @@ def run_ui() -> None:
         size_var: tk.IntVar | None = None
         sync_floating_controls: Callable[[bool], None] | None = None
         sync_display_cb: Callable[[], None] | None = None
+        sync_wallpaper_cb: Callable[[], None] | None = None
         sync_floating_cb: Callable[[], None] | None = None
 
         def place_settings_window() -> None:
@@ -14485,12 +14580,25 @@ def run_ui() -> None:
                     chosen = _choose_panel_monitor(fresh_monitors, None)
                 monitor_var.set(_monitor_label(chosen) if chosen is not None else no_mon)
                 panel_mode_var.set(state.get("display_mode") == DISPLAY_MODE_PANEL)
+                shortcut_enabled_var.set(bool(state.get("shortcut_enabled", True)))
+                shortcut_mode_var.set(_normalize_shortcut_mode(state.get("shortcut_mode")))
+                shortcut_key_var.set(
+                    key_id_to_label.get(
+                        _normalize_shortcut_key(state.get("shortcut_key")), "Ctrl"
+                    )
+                )
+                shortcut_count_var.set(
+                    str(_normalize_shortcut_repeat_count(state.get("shortcut_repeat_count")))
+                )
+                shortcut_combo_keys[:] = _normalize_shortcut_combo(state.get("shortcut_combo"))
+                shortcut_combo_var.set(_format_shortcut_combo(shortcut_combo_keys))
+                update_shortcut_controls()
                 update_panel_status()
 
             sync_display_cb = _sync_display_state
 
         def build_wallpaper_tab() -> None:
-            nonlocal commit_all_directory_weights, apply_wallpaper_image_seconds
+            nonlocal commit_all_directory_weights, apply_wallpaper_image_seconds, sync_wallpaper_cb
             # ── Tab 3: 动态壁纸 ──
             wallpaper_folders = list(state.get("wallpaper_folders") or [])
             wallpaper_disabled_folders = list(
@@ -15107,6 +15215,38 @@ def run_ui() -> None:
                     )
                 bind_weight_list_wheel(weight_rows)
                 sync_weight_scrollregion()
+
+            def _sync_wallpaper_state() -> None:
+                fresh_folders = list(state.get("wallpaper_folders") or [])
+                wallpaper_folders[:] = fresh_folders
+                wallpaper_disabled_folders[:] = list(
+                    state.get("wallpaper_disabled_folders") or []
+                )
+                wallpaper_folder_depths.clear()
+                wallpaper_folder_depths.update(
+                    _normalize_wallpaper_folder_depths(
+                        state.get("wallpaper_folder_depths"),
+                        fresh_folders,
+                    )
+                )
+                wallpaper_image_seconds_var.set(
+                    str(int(state["wallpaper_image_seconds"]))
+                )
+                wallpaper_audio_var.set(bool(state.get("wallpaper_audio", True)))
+                wallpaper_random_mode_var.set(
+                    _normalize_wallpaper_random_mode(
+                        state.get("wallpaper_random_mode")
+                    )
+                )
+                weights = _normalize_wallpaper_weights(
+                    state.get("wallpaper_subdir_weights")
+                )
+                for wkey, wvar in list(weight_vars.items()):
+                    target_val = str(weights.get(wkey, WALLPAPER_DIR_WEIGHT_DEFAULT))
+                    if str(wvar.get()) != target_val:
+                        wvar.set(target_val)
+
+            sync_wallpaper_cb = _sync_wallpaper_state
 
             wp_subtab_state["refresh_weights"] = refresh_weight_rows
 
@@ -15815,6 +15955,8 @@ def run_ui() -> None:
 
         def _reopen_sync(target_tab: str, target_wp_tab: str) -> None:
             state["settings_readings_changed"] = on_readings_changed
+            if callable(sync_wallpaper_cb):
+                sync_wallpaper_cb()
             refresh_dir_ui = wp_subtab_state.get("refresh_dir_ui")
             if callable(refresh_dir_ui):
                 state["wallpaper_scan_callback"] = refresh_dir_ui

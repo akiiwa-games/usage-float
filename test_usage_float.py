@@ -4308,6 +4308,596 @@ class FloatingPlacementTests(unittest.TestCase):
         self.assertEqual(seen["mon_values_after"], [(primary_lbl, secondary_lbl)])
         self.assertTrue(seen["rebuilt_on_lang"])
 
+    def test_panel_reuse_refreshes_detail_and_reset_targets(self) -> None:
+        from datetime import datetime, timezone
+
+        seen: dict[str, object] = {}
+
+        def body(scope) -> None:
+            state = scope["state"]
+            state["panel_active"] = True
+            state["panel_monitor"] = self.PRIMARY
+            now = datetime.now(timezone.utc).isoformat()
+            p_np = usage_float_module.ProviderUsage(
+                provider_id="llmproxy",
+                display_name="llmproxy",
+                plan_label="metered",
+                windows=[],
+                error=None,
+                available=False,
+                stale=False,
+                fetched_at=now,
+                backend_kind="metered_usd",
+                usage_details={"kind": "metered_usd", "query": "no_permission"},
+            )
+            p_to = usage_float_module.ProviderUsage(
+                provider_id="llmproxy",
+                display_name="llmproxy",
+                plan_label="metered",
+                windows=[],
+                error="timeout",
+                available=False,
+                stale=False,
+                fetched_at=now,
+                backend_kind="metered_usd",
+                usage_details={"kind": "metered_usd", "query": "failed", "read_error": "request timeout"},
+            )
+            state["providers"] = [p_np]
+            scope["render"]()
+            title_id_1 = id(state["panel_items"][0]["title"])
+            seen["r1_details"] = [text for _, text in state.get("detail_targets", [])]
+
+            state["providers"] = [p_to]
+            scope["render"]()
+            seen["r2_reused"] = id(state["panel_items"][0]["title"]) == title_id_1
+            seen["r2_details"] = [text for _, text in state.get("detail_targets", [])]
+            seen["r2_panel_details"] = [text for _, text in state.get("panel_detail_targets", [])]
+
+            # Language switch while reusing widgets updates translated detail text too.
+            state["providers"] = [p_np]
+            scope["render"]()
+            prev_lang = usage_float_module._ACTIVE_LANGUAGE
+            try:
+                usage_float_module._ACTIVE_LANGUAGE = "en"
+                scope["render"]()
+                seen["en_reused"] = id(state["panel_items"][0]["title"]) == title_id_1
+                seen["en_details"] = [text for _, text in state.get("detail_targets", [])]
+            finally:
+                usage_float_module._ACTIVE_LANGUAGE = prev_lang
+
+            # Reset target refresh when panel row keeps structure but changes reset target eligibility.
+            p_reset_on = usage_float_module.ProviderUsage(
+                provider_id="claude",
+                display_name="claude",
+                plan_label="max",
+                windows=[usage_float_module.UsageWindow(id="seven_day", label="7d", used_pct=40.0, resets_at=None)],
+                error=None,
+                available=True,
+                stale=False,
+                fetched_at=now,
+            )
+            p_reset_off = usage_float_module.ProviderUsage(
+                provider_id="claude",
+                display_name="claude",
+                plan_label="max",
+                windows=[usage_float_module.UsageWindow(id="seven_day", label="7d", used_pct=40.0, resets_at=None)],
+                error=None,
+                available=True,
+                stale=False,
+                fetched_at=now,
+            )
+            scope["cfg"]["providers"] = ["claude:7d"]
+            with patch.object(usage_float_module, "row_opens_reset_ui", return_value=True):
+                state["providers"] = [p_reset_on]
+                scope["render"]()
+                reset_id_1 = id(state["panel_items"][0]["title"])
+                seen["reset_on"] = len(state.get("reset_click_targets", []))
+            with patch.object(usage_float_module, "row_opens_reset_ui", return_value=False):
+                state["providers"] = [p_reset_off]
+                scope["render"]()
+                seen["reset_reused"] = id(state["panel_items"][0]["title"]) == reset_id_1
+                seen["reset_off"] = len(state.get("reset_click_targets", []))
+                seen["panel_reset_off"] = len(state.get("panel_reset_targets", []))
+
+        _run_floating_ui({"providers": ["llmproxy"], "language": "zh"}, lambda: [self.PRIMARY], body)
+        self.assertTrue(seen["r2_reused"])
+        self.assertEqual(seen["r1_details"], ["无查询权限"])
+        self.assertEqual(seen["r2_details"], ["request timeout"])
+        self.assertEqual(seen["r2_panel_details"], ["request timeout"])
+        self.assertTrue(seen["en_reused"])
+        self.assertEqual(seen["en_details"], ["No permission to query usage"])
+        self.assertEqual(seen["reset_on"], 1)
+        self.assertTrue(seen["reset_reused"])
+        self.assertEqual(seen["reset_off"], 0)
+        self.assertEqual(seen["panel_reset_off"], 0)
+
+    def test_warm_settings_reopen_syncs_shortcut_and_wallpaper_state(self) -> None:
+        import tkinter as tk
+        from unittest import mock
+
+        seen: dict[str, object] = {}
+
+        def find_by_class(widget, cls: str) -> list:
+            out = []
+            for child in widget.winfo_children():
+                if child.winfo_class() == cls:
+                    out.append(child)
+                out.extend(find_by_class(child, cls))
+            return out
+
+        def body(scope) -> None:
+            state = scope["state"]
+            cfg = scope["cfg"]
+            with mock.patch.object(tk.Wm, "deiconify"), mock.patch.object(tk.Misc, "focus_set"), \
+                    mock.patch.object(tk.Misc, "lift"), mock.patch.object(usage_float_module, "save_config"):
+                state["shortcut_enabled"] = True
+                state["shortcut_mode"] = usage_float_module.SHORTCUT_MODE_REPEAT
+                state["shortcut_key"] = "ctrl"
+                state["shortcut_repeat_count"] = 2
+                state["shortcut_combo"] = ["ctrl", "alt", "u"]
+                scope["open_settings"](initial_tab="副屏")
+                w1 = state["settings_win"]
+                w1.update_idletasks()
+                w1.tk.call(w1.protocol("WM_DELETE_WINDOW"))
+
+                # External shortcut mutations while warm-cached
+                state["shortcut_enabled"] = False
+                state["shortcut_mode"] = usage_float_module.SHORTCUT_MODE_COMBO
+                state["shortcut_key"] = "alt"
+                state["shortcut_repeat_count"] = 5
+                state["shortcut_combo"] = ["ctrl", "shift", "p"]
+                scope["open_settings"](initial_tab="副屏")
+                w2 = state["settings_win"]
+                w2.update_idletasks()
+                seen["shortcut_reused"] = w2 is w1
+                w2.tk.call(w2.protocol("WM_DELETE_WINDOW"))
+                seen["shortcut_cfg"] = (
+                    cfg["shortcut_enabled"],
+                    cfg["shortcut_mode"],
+                    cfg["shortcut_key"],
+                    cfg["shortcut_repeat_count"],
+                    cfg["shortcut_combo"],
+                )
+                seen["shortcut_state"] = (
+                    state["shortcut_enabled"],
+                    state["shortcut_mode"],
+                    state["shortcut_key"],
+                    state["shortcut_repeat_count"],
+                    state["shortcut_combo"],
+                )
+
+                # External wallpaper mutations while warm-cached
+                state["wallpaper_image_seconds"] = 10
+                state["wallpaper_audio"] = True
+                state["wallpaper_random_mode"] = WALLPAPER_RANDOM_MODE_GLOBAL
+                scope["open_settings"](initial_tab="动态壁纸")
+                w3 = state["settings_win"]
+                w3.update_idletasks()
+                w3.tk.call(w3.protocol("WM_DELETE_WINDOW"))
+
+                state["wallpaper_image_seconds"] = 60
+                state["wallpaper_audio"] = False
+                state["wallpaper_random_mode"] = WALLPAPER_RANDOM_MODE_DIRECTORY
+                scope["open_settings"](initial_tab="动态壁纸")
+                w4 = state["settings_win"]
+                w4.update_idletasks()
+                seen["wp_reused"] = w4 is w3
+                seen["wp_spins"] = [sp.get() for sp in find_by_class(w4, "Spinbox")]
+                w4.tk.call(w4.protocol("WM_DELETE_WINDOW"))
+                seen["wp_cfg"] = (
+                    cfg["wallpaper_image_seconds"],
+                    cfg["wallpaper_audio"],
+                    cfg["wallpaper_random_mode"],
+                )
+                seen["wp_state"] = (
+                    state["wallpaper_image_seconds"],
+                    state["wallpaper_audio"],
+                    state["wallpaper_random_mode"],
+                )
+
+        _run_floating_ui(
+            {
+                "font_size": 11,
+                "language": "zh",
+                "wallpaper_image_seconds": 10,
+                "wallpaper_audio": True,
+                "wallpaper_random_mode": WALLPAPER_RANDOM_MODE_GLOBAL,
+            },
+            lambda: [self.PRIMARY],
+            body,
+        )
+        expected_shortcut = (False, usage_float_module.SHORTCUT_MODE_COMBO, "alt", 5, ["ctrl", "shift", "p"])
+        self.assertTrue(seen["shortcut_reused"])
+        self.assertEqual(seen["shortcut_cfg"], expected_shortcut)
+        self.assertEqual(seen["shortcut_state"], expected_shortcut)
+        self.assertTrue(seen["wp_reused"])
+        self.assertIn("60", seen["wp_spins"])
+        self.assertEqual(seen["wp_cfg"], (60, False, WALLPAPER_RANDOM_MODE_DIRECTORY))
+        self.assertEqual(seen["wp_state"], (60, False, WALLPAPER_RANDOM_MODE_DIRECTORY))
+
+    def test_present_settings_window_resets_topmost_on_exception(self) -> None:
+        from unittest import mock
+
+        events: list[object] = []
+
+        class FakeWindow:
+            def __init__(self) -> None:
+                self._updates = 0
+
+            def deiconify(self) -> None:
+                events.append("deiconify")
+
+            def update_idletasks(self) -> None:
+                self._updates += 1
+                events.append(f"update_{self._updates}")
+                if self._updates == 2:
+                    raise RuntimeError("boom during update")
+
+            def attributes(self, name: str, value: object) -> None:
+                events.append(("attributes", name, value))
+
+            def wm_frame(self) -> str:
+                return "0x0"
+
+            def winfo_id(self) -> int:
+                return 0
+
+            def lift(self) -> None:
+                events.append("lift")
+
+            def focus_force(self) -> None:
+                events.append("focus_force")
+
+            def focus_set(self) -> None:
+                events.append("focus_set")
+
+        def body(scope) -> None:
+            present = scope["_present_settings_window"]
+            with mock.patch.object(usage_float_module.sys, "platform", "win32"):
+                present(FakeWindow())
+
+        _run_floating_ui({"language": "zh"}, lambda: [self.PRIMARY], body)
+        self.assertIn(("attributes", "-topmost", True), events)
+        self.assertIn(("attributes", "-topmost", False), events)
+        self.assertLess(
+            events.index(("attributes", "-topmost", True)),
+            events.index(("attributes", "-topmost", False)),
+        )
+        self.assertIn("lift", events)
+        self.assertIn("focus_force", events)
+
+    def test_float_metered_usd_row_keeps_left_title_visible_and_right_unclipped(self) -> None:
+        from datetime import datetime, timezone
+
+        seen: dict[str, object] = {}
+
+        def body(scope) -> None:
+            state = scope["state"]
+            root = scope["root"]
+            now = datetime.now(timezone.utc).isoformat()
+            p1 = usage_float_module.ProviderUsage(
+                provider_id="llmproxy",
+                display_name="llmproxy",
+                plan_label="metered",
+                windows=[usage_float_module.UsageWindow(id="balance", label="", used_pct=1.0, resets_at=None)],
+                error=None,
+                available=True,
+                stale=False,
+                fetched_at=now,
+                summary="已用 $123.45 / $200",
+            )
+            state["providers"] = [p1]
+            scope["render"]()
+            root.update_idletasks()
+            root.update()
+            item1 = state["float_items"][0]
+            seen["r1"] = {
+                "left_text": item1["left"].cget("text"),
+                "left_w": item1["left"].winfo_width(),
+                "left_req": item1["left"].winfo_reqwidth(),
+                "pct_text": item1["pct"].cget("text"),
+                "pct_w": item1["pct"].winfo_width(),
+                "pct_req": item1["pct"].winfo_reqwidth(),
+            }
+            id1 = id(item1["row"])
+
+            p2 = usage_float_module.ProviderUsage(
+                provider_id="llmproxy",
+                display_name="llmproxy",
+                plan_label="metered",
+                windows=[usage_float_module.UsageWindow(id="balance", label="", used_pct=1.0, resets_at=None)],
+                error=None,
+                available=True,
+                stale=False,
+                fetched_at=now,
+                summary="已用 $150.00 / $200",
+            )
+            state["providers"] = [p2]
+            scope["render"]()
+            root.update_idletasks()
+            root.update()
+            item2 = state["float_items"][0]
+            seen["reused"] = id(item2["row"]) == id1
+            seen["r2"] = {
+                "left_text": item2["left"].cget("text"),
+                "left_w": item2["left"].winfo_width(),
+                "left_req": item2["left"].winfo_reqwidth(),
+                "pct_text": item2["pct"].cget("text"),
+                "pct_w": item2["pct"].winfo_width(),
+                "pct_req": item2["pct"].winfo_reqwidth(),
+            }
+
+        _run_floating_ui({"providers": ["llmproxy"], "language": "zh"}, lambda: [self.PRIMARY], body)
+        for key in ("r1", "r2"):
+            row = seen[key]
+            self.assertGreaterEqual(row["left_w"], 40)
+            self.assertGreaterEqual(row["left_w"], row["left_req"])
+            self.assertGreaterEqual(row["pct_w"], row["pct_req"])
+            self.assertEqual(row["left_text"], "llmproxy")
+        self.assertTrue(seen["reused"])
+
+
+class OpenCodeGoSqliteCredentialTests(unittest.TestCase):
+    def _make_db(self, db_path: Path, rows: list[tuple[str, str, int, int]]) -> None:
+        import sqlite3
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS credential ("
+                "integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER)"
+            )
+            conn.execute("DELETE FROM credential")
+            conn.executemany(
+                "INSERT INTO credential (integration_id, value, active, time_updated) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _run_with_home(self, home: Path, fn, *, clear_path: bool = True):
+        env_patch = {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+        }
+        if clear_path:
+            env_patch["PATH"] = ""
+        saved_db = os.environ.pop("OPENCODE_DB_PATH", None)
+        saved_xdg = os.environ.pop("XDG_DATA_HOME", None)
+        saved_cache = usage_float_module._OPENCODE_GO_CRED_CACHE
+        usage_float_module._OPENCODE_GO_CRED_CACHE = None
+        try:
+            with patch.object(usage_float_module, "HOME", home), \
+                 patch.dict(os.environ, env_patch, clear=False):
+                return fn()
+        finally:
+            usage_float_module._OPENCODE_GO_CRED_CACHE = saved_cache
+            if saved_db is not None:
+                os.environ["OPENCODE_DB_PATH"] = saved_db
+            if saved_xdg is not None:
+                os.environ["XDG_DATA_HOME"] = saved_xdg
+
+    def test_sqlite_filters_active_and_orders_opencode_before_opencode_go(self) -> None:
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            db = home / ".local" / "share" / "opencode" / "opencode.db"
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "go-old"}), 1, 100),
+                ("opencode-go", json.dumps({"type": "key", "key": "go-new"}), 1, 200),
+                ("opencode", json.dumps({"type": "key", "key": "oc-inactive"}), 0, 999),
+                ("opencode", json.dumps({"type": "oauth", "access": "oc-oauth-tok", "metadata": {"orgID": "org_abc123"}}), 1, 150),
+            ])
+            got = self._run_with_home(home, usage_float_module._opencode_go_credential_material)
+            self.assertEqual(got, "oc-oauth-tok")
+
+            # Without an opencode login, active newer opencode-go row wins over inactive row.
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "go-inactive"}), 0, 999),
+                ("opencode-go", json.dumps({"type": "key", "key": "go-active-old"}), 1, 10),
+                ("opencode-go", json.dumps({"type": "key", "key": "go-active-new"}), 1, 50),
+            ])
+            got_go = self._run_with_home(home, usage_float_module._opencode_go_credential_material)
+            self.assertEqual(got_go, "go-active-new")
+
+    def test_sqlite_opens_read_only(self) -> None:
+        import sqlite3
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            db = home / ".local" / "share" / "opencode" / "opencode.db"
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "ro-key"}), 1, 100),
+            ])
+            real_connect = sqlite3.connect
+            write_errors: list[str] = []
+            connect_calls: list[tuple[str, dict]] = []
+
+            def spy_connect(target, *args, **kwargs):
+                connect_calls.append((str(target), dict(kwargs)))
+                conn = real_connect(target, *args, **kwargs)
+                try:
+                    conn.execute("CREATE TABLE _ro_probe (x INTEGER)")
+                    raise AssertionError("SQLite connection was writable; expected read-only mode=ro")
+                except sqlite3.OperationalError as exc:
+                    write_errors.append(str(exc))
+                return conn
+
+            def run():
+                with patch.object(sqlite3, "connect", side_effect=spy_connect):
+                    return usage_float_module._opencode_go_credential_material()
+
+            got = self._run_with_home(home, run)
+            self.assertEqual(got, "ro-key")
+            self.assertEqual(len(connect_calls), 1)
+            self.assertIn("mode=ro", connect_calls[0][0])
+            self.assertTrue(connect_calls[0][1].get("uri"))
+            self.assertEqual(len(write_errors), 1)
+            self.assertIn("readonly", write_errors[0].lower())
+
+    def test_sqlite_cache_invalidation_and_same_size_preserved_mtime(self) -> None:
+        import sqlite3
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            data_dir = home / ".local" / "share" / "opencode"
+            db = data_dir / "opencode.db"
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "AAAA1111"}), 1, 100),
+            ])
+            real_connect = sqlite3.connect
+            connect_count = 0
+
+            def counting_connect(*args, **kwargs):
+                nonlocal connect_count
+                connect_count += 1
+                return real_connect(*args, **kwargs)
+
+            def run():
+                with patch.object(sqlite3, "connect", side_effect=counting_connect):
+                    v1 = usage_float_module._opencode_go_credential_material()
+                    v1_cached = usage_float_module._opencode_go_credential_material()
+                    count_after_hit = connect_count
+
+                    # Normal update invalidates cache.
+                    conn = real_connect(str(db))
+                    conn.execute(
+                        "UPDATE credential SET value = ?, time_updated = 200 WHERE integration_id = 'opencode-go'",
+                        (json.dumps({"type": "key", "key": "CCCC3333"}),),
+                    )
+                    conn.commit()
+                    conn.close()
+                    v_normal = usage_float_module._opencode_go_credential_material()
+
+                    # Same-size in-place mutation with preserved mtime_ns also invalidates cache.
+                    st = db.stat()
+                    conn = real_connect(str(db))
+                    conn.execute(
+                        "UPDATE credential SET value = ? WHERE integration_id = 'opencode-go'",
+                        (json.dumps({"type": "key", "key": "DDDD4444"}),),
+                    )
+                    conn.commit()
+                    conn.close()
+                    os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    v_same_stamp = usage_float_module._opencode_go_credential_material()
+
+                    # Same-size preserved-mtime mutation on auth.json fallback also invalidates cache.
+                    db.unlink()
+                    auth = data_dir / "auth.json"
+                    auth.write_text(json.dumps({"opencode-go": {"key": "auth-1111"}}), encoding="utf-8")
+                    a1 = usage_float_module._opencode_go_credential_material()
+                    st_a = auth.stat()
+                    auth.write_text(json.dumps({"opencode-go": {"key": "auth-2222"}}), encoding="utf-8")
+                    os.utime(auth, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+                    a2 = usage_float_module._opencode_go_credential_material()
+
+                    return (v1, v1_cached, count_after_hit, v_normal, v_same_stamp, a1, a2)
+
+            v1, v1_cached, count_after_hit, v_normal, v_same_stamp, a1, a2 = self._run_with_home(home, run)
+            self.assertEqual(v1, "AAAA1111")
+            self.assertEqual(v1_cached, "AAAA1111")
+            self.assertEqual(count_after_hit, 1)
+            self.assertEqual(v_normal, "CCCC3333")
+            self.assertEqual(v_same_stamp, "DDDD4444")
+            self.assertEqual(a1, "auth-1111")
+            self.assertEqual(a2, "auth-2222")
+
+    def test_sqlite_locked_db_does_not_cache_fallback_and_recovers_on_unlock(self) -> None:
+        import sqlite3
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            data_dir = home / ".local" / "share" / "opencode"
+            db = data_dir / "opencode.db"
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "db-real-key"}), 1, 100),
+            ])
+            (data_dir / "auth.json").write_text(
+                json.dumps({"opencode-go": {"key": "auth-fallback-key"}}),
+                encoding="utf-8",
+            )
+
+            def run():
+                lock_conn = sqlite3.connect(str(db), isolation_level=None)
+                try:
+                    lock_conn.execute("BEGIN EXCLUSIVE")
+                    while_locked = usage_float_module._opencode_go_credential_material()
+                    cache_while_locked = usage_float_module._OPENCODE_GO_CRED_CACHE
+                    lock_conn.execute("ROLLBACK")
+                    lock_conn.close()
+                    after_unlock = usage_float_module._opencode_go_credential_material()
+                    cache_after_unlock = usage_float_module._OPENCODE_GO_CRED_CACHE
+                    return while_locked, cache_while_locked, after_unlock, cache_after_unlock
+                finally:
+                    try:
+                        lock_conn.close()
+                    except Exception:
+                        pass
+
+            while_locked, cache_while_locked, after_unlock, cache_after_unlock = self._run_with_home(home, run)
+            self.assertEqual(while_locked, "auth-fallback-key")
+            self.assertIsNone(cache_while_locked)
+            self.assertEqual(after_unlock, "db-real-key")
+            self.assertIsNotNone(cache_after_unlock)
+            self.assertTrue(cache_after_unlock[2])
+
+    def test_sqlite_missing_corrupt_and_bad_schema_fall_back_to_auth_json(self) -> None:
+        import sqlite3
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            data_dir = home / ".local" / "share" / "opencode"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db = data_dir / "opencode.db"
+            auth = data_dir / "auth.json"
+            auth.write_text(json.dumps({"opencode-go": {"key": "fallback-key"}}), encoding="utf-8")
+
+            # Missing DB
+            self.assertEqual(
+                self._run_with_home(home, usage_float_module._opencode_go_credential_material),
+                "fallback-key",
+            )
+
+            # Corrupt DB
+            db.write_bytes(b"NOT A SQLITE DATABASE" * 20)
+            self.assertEqual(
+                self._run_with_home(home, usage_float_module._opencode_go_credential_material),
+                "fallback-key",
+            )
+
+            # Missing table
+            db.unlink()
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE other (x TEXT)")
+            conn.commit()
+            conn.close()
+            self.assertEqual(
+                self._run_with_home(home, usage_float_module._opencode_go_credential_material),
+                "fallback-key",
+            )
+
+            # Missing active column
+            db.unlink()
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE credential (integration_id TEXT, value TEXT)")
+            conn.commit()
+            conn.close()
+            self.assertEqual(
+                self._run_with_home(home, usage_float_module._opencode_go_credential_material),
+                "fallback-key",
+            )
+
+            # Empty valid DB (no active rows)
+            db.unlink()
+            self._make_db(db, [
+                ("opencode-go", json.dumps({"type": "key", "key": "inactive-only"}), 0, 100),
+            ])
+            self.assertEqual(
+                self._run_with_home(home, usage_float_module._opencode_go_credential_material),
+                "fallback-key",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
