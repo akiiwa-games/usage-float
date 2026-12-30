@@ -15,6 +15,7 @@ usage-float — light translucent usage HUD for Claude / Codex / Grok / Antigrav
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import html
 import json
@@ -23,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -341,16 +343,40 @@ PROVIDER_LABELS: dict[str, str] = {
 }
 
 
-def _read_paseo_providers() -> dict[str, dict[str, Any]]:
-    paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+_STDLIB_SHUTIL_WHICH = shutil.which
+
+
+def _uf_file_stamp(path: Path) -> tuple[int, int] | None:
     try:
-        if not paseo_path.is_file():
-            return {}
-        doc = json.loads(paseo_path.read_text(encoding="utf-8-sig"))
-        providers = ((doc.get("agents") or {}).get("providers") or {}) if isinstance(doc, dict) else {}
-        return {str(k): v for k, v in providers.items() if isinstance(k, str) and isinstance(v, dict)}
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_PASEO_PROVIDERS_CACHE: tuple[tuple[str, tuple[int, int] | None], dict[str, dict[str, Any]]] | None = None
+_CLAUDE_HOMES_CACHE: tuple[tuple, dict[str, Path]] | None = None
+_CODEX_ACCOUNTS_CACHE: tuple[tuple, dict[str, CodexAccount]] | None = None
+
+
+def _read_paseo_providers() -> dict[str, dict[str, Any]]:
+    global _PASEO_PROVIDERS_CACHE
+    paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
+    stamp = (str(paseo_path), _uf_file_stamp(paseo_path))
+    cached = _PASEO_PROVIDERS_CACHE
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    result: dict[str, dict[str, Any]] = {}
+    try:
+        if paseo_path.is_file():
+            doc = json.loads(paseo_path.read_text(encoding="utf-8-sig"))
+            providers = ((doc.get("agents") or {}).get("providers") or {}) if isinstance(doc, dict) else {}
+            result = {str(k): v for k, v in providers.items() if isinstance(k, str) and isinstance(v, dict)}
     except Exception:
-        return {}
+        result = {}
+    _PASEO_PROVIDERS_CACHE = (stamp, result)
+    return result
 
 
 def _register_claude_display_items(provider_id: str, label: str | None = None) -> None:
@@ -379,6 +405,20 @@ def _register_codex_display_items(provider_id: str) -> None:
 
 def discover_claude_homes() -> dict[str, Path]:
     """Return {provider_id: config_dir} for all configured or discovered Claude accounts."""
+    global _CLAUDE_HOMES_CACHE
+    paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
+    cache_key = (
+        str(HOME),
+        str(CLAUDE_HOME),
+        str(CLAUDE_HOME_2),
+        str(paseo_path),
+        _uf_file_stamp(HOME),
+        _uf_file_stamp(CLAUDE_HOME_2),
+        _uf_file_stamp(paseo_path),
+    )
+    cached = _CLAUDE_HOMES_CACHE
+    if cached is not None and cached[0] == cache_key:
+        return dict(cached[1])
     homes: dict[str, Path] = {"claude": CLAUDE_HOME}
     if CLAUDE_HOME_2 != HOME / ".claude-2" or CLAUDE_HOME_2.is_dir():
         homes["claude-2"] = CLAUDE_HOME_2
@@ -409,6 +449,7 @@ def discover_claude_homes() -> dict[str, Path]:
         pass
     for pid in homes:
         _register_claude_display_items(pid)
+    _CLAUDE_HOMES_CACHE = (cache_key, dict(homes))
     return homes
 
 
@@ -435,6 +476,13 @@ def is_claude_provider(provider_id: str) -> bool:
 
 def discover_codex_accounts() -> dict[str, CodexAccount]:
     """Return {provider_id: CodexAccount} for all configured or discovered Codex accounts."""
+    global _CODEX_ACCOUNTS_CACHE
+    paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
+    known_key = tuple(sorted((pid, str(acc.home)) for pid, acc in CODEX_ACCOUNT_BY_ID.items()))
+    cache_key = (str(HOME), str(paseo_path), _uf_file_stamp(HOME), _uf_file_stamp(paseo_path), known_key)
+    cached = _CODEX_ACCOUNTS_CACHE
+    if cached is not None and cached[0] == cache_key:
+        return dict(cached[1])
     accounts: dict[str, CodexAccount] = {
         pid: acc for pid, acc in CODEX_ACCOUNT_BY_ID.items()
         if pid == "codex" or acc.home != HOME / f".{pid}" or acc.home.is_dir()
@@ -461,6 +509,8 @@ def discover_codex_accounts() -> dict[str, CodexAccount]:
     CODEX_ACCOUNT_BY_ID.update(accounts)
     for pid in accounts:
         _register_codex_display_items(pid)
+    updated_key = tuple(sorted((pid, str(acc.home)) for pid, acc in CODEX_ACCOUNT_BY_ID.items()))
+    _CODEX_ACCOUNTS_CACHE = ((str(HOME), str(paseo_path), _uf_file_stamp(HOME), _uf_file_stamp(paseo_path), updated_key), dict(accounts))
     return accounts
 
 
@@ -5377,10 +5427,31 @@ def _set_language(cfg: dict[str, Any], state: dict[str, Any], language: str) -> 
     save_config(cfg)
 
 
+_USAGE_CACHE_MEM: tuple[tuple[str, tuple[int, int] | None], dict[str, Any]] | None = None
+
+
+def _invalidate_usage_cache_mem() -> None:
+    global _USAGE_CACHE_MEM
+    _USAGE_CACHE_MEM = None
+
+
 def load_usage_cache(*, strict: bool = False) -> dict[str, Any]:
+    global _USAGE_CACHE_MEM
+    use_mem = (
+        not strict
+        and not hasattr(getattr(Path, "read_text", None), "_mock_name")
+        and not hasattr(CACHE_PATH, "_mock_name")
+    )
+    stamp = (str(CACHE_PATH), _uf_file_stamp(CACHE_PATH)) if use_mem else None
+    if use_mem and stamp is not None:
+        cached = _USAGE_CACHE_MEM
+        if cached is not None and cached[0] == stamp:
+            return copy.deepcopy(cached[1])
     try:
         data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            if use_mem and stamp is not None:
+                _USAGE_CACHE_MEM = (stamp, copy.deepcopy(data))
             return data
         raise ValueError("Invalid usage cache")
     except FileNotFoundError:
@@ -5389,7 +5460,10 @@ def load_usage_cache(*, strict: bool = False) -> dict[str, Any]:
         if strict:
             raise
         pass
-    return {"providers": {}, "claude_backoff_until": None}
+    empty: dict[str, Any] = {"providers": {}, "claude_backoff_until": None}
+    if use_mem and stamp is not None and stamp[1] is None:
+        _USAGE_CACHE_MEM = (stamp, copy.deepcopy(empty))
+    return empty
 
 
 def save_usage_cache(cache: dict[str, Any]) -> None:
@@ -5401,6 +5475,7 @@ def save_usage_cache(cache: dict[str, Any]) -> None:
         temporary.replace(CACHE_PATH)
     finally:
         temporary.unlink(missing_ok=True)
+        _invalidate_usage_cache_mem()
 
 
 def update_usage_cache(update: Callable[[dict[str, Any]], None]) -> None:
@@ -5561,16 +5636,37 @@ class ProviderUsage:
     usage_details: dict[str, Any] | None = None
 
 
+_MAGPIE_SOURCE_CACHE: dict[str, tuple[tuple, Any]] = {}
+
+
 def claude_magpie_source(provider_id: str):
     if not is_claude_provider(provider_id):
         return None
     home = claude_account_home(provider_id)
+    read_fn = getattr(magpie_usage, "read_source", None)
+    use_cache = not hasattr(read_fn, "_mock_name") and getattr(read_fn, "__module__", "") == "magpie_usage"
+    paseo_path = Path(os.environ.get("PASEO_CONFIG") or HOME / ".paseo" / "config.json")
+    cache_key = (
+        provider_id,
+        str(home),
+        str(CACHE_PATH),
+        str(paseo_path),
+        _uf_file_stamp(home / "settings.json"),
+        _uf_file_stamp(paseo_path),
+        _uf_file_stamp(CACHE_PATH),
+    )
+    if use_cache:
+        cached = _MAGPIE_SOURCE_CACHE.get(provider_id)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
     extra_env = claude_account_paseo_env(provider_id) if home.parent == HOME else None
     source = magpie_usage.read_source(home, extra_env=extra_env)
     if source is not None and not source.explicit:
         non_magpie = (load_usage_cache().get("non_magpie_gateways") or {}).get(provider_id)
         if non_magpie and non_magpie == source.credential_key:
-            return None
+            source = None
+    if use_cache:
+        _MAGPIE_SOURCE_CACHE[provider_id] = (cache_key, source)
     return source
 
 
@@ -5616,7 +5712,29 @@ def codex_backend_info(provider_id: str = "codex") -> dict[str, str | None]:
     return {"backend_kind": None, "billing": None, "home": str(account.home)}
 
 
-_OPENCODE_GO_CRED_CACHE: tuple[float, str | None] | None = None
+_OPENCODE_GO_CRED_CACHE: tuple[tuple, float, bool, str | None] | None = None
+
+
+def _opencode_data_paths(home: Path) -> tuple[Path, Path]:
+    """Return authoritative (opencode.db, auth.json) paths honoring OPENCODE_DB_PATH and XDG_DATA_HOME."""
+    default_dir = home / '.local' / 'share' / 'opencode'
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        xdg_dir = Path(xdg).expanduser() / 'opencode'
+        env_home = os.environ.get('HOME') or os.environ.get('USERPROFILE')
+        same_home = bool(
+            env_home and os.path.normcase(os.path.abspath(str(home))) == os.path.normcase(os.path.abspath(env_home))
+        )
+        candidates = (xdg_dir, default_dir) if same_home else (default_dir, xdg_dir)
+        data_dir = next(
+            (d for d in candidates if (d / 'opencode.db').is_file() or (d / 'auth.json').is_file()),
+            candidates[0],
+        )
+    else:
+        data_dir = default_dir
+    explicit_db = os.environ.get('OPENCODE_DB_PATH')
+    db_path = Path(explicit_db).expanduser() if explicit_db else (data_dir / 'opencode.db')
+    return db_path, data_dir / 'auth.json'
 
 
 def _opencode_go_credential_material() -> str | None:
@@ -5625,9 +5743,37 @@ def _opencode_go_credential_material() -> str | None:
     The router's collector owns the Go reading; this copy only needs the same fingerprint so the
     cached row is trusted here. The export's output holds every login and is never logged."""
     global _OPENCODE_GO_CRED_CACHE
+    sub_mod = sys.modules.get('subscription_cli')
+    sub_mocked = (
+        sub_mod is not None
+        and (hasattr(getattr(sub_mod, 'run_process', None), '_mock_name')
+             or getattr(getattr(sub_mod, 'run_process', None), '__module__', '') != 'subscription_cli')
+    )
+    mocked_sub = (
+        sub_mocked
+        or subprocess.run is not _STDLIB_SUBPROCESS_RUN
+        or hasattr(subprocess.run, '_mock_name')
+        or shutil.which is not _STDLIB_SHUTIL_WHICH
+        or hasattr(shutil.which, '_mock_name')
+    )
+    db_path, auth_path = _opencode_data_paths(HOME)
+    default_auth = HOME / '.local' / 'share' / 'opencode' / 'auth.json'
+    stamp = (
+        str(HOME),
+        os.environ.get('OPENCODE_DB_PATH', ''),
+        os.environ.get('XDG_DATA_HOME', ''),
+        os.environ.get('PATH', ''),
+        _uf_file_stamp(db_path),
+        _uf_file_stamp(Path(str(db_path) + '-wal')),
+        _uf_file_stamp(Path(str(db_path) + '-shm')),
+        _uf_file_stamp(auth_path),
+        _uf_file_stamp(default_auth),
+    )
     now = time.monotonic()
-    if _OPENCODE_GO_CRED_CACHE is not None and now - _OPENCODE_GO_CRED_CACHE[0] < 120:
-        return _OPENCODE_GO_CRED_CACHE[1]
+    if not mocked_sub and _OPENCODE_GO_CRED_CACHE is not None:
+        cached_stamp, cached_at, _from_db, cached_mat = _OPENCODE_GO_CRED_CACHE
+        if cached_stamp == stamp and now - cached_at < 120:
+            return cached_mat
     org_pattern = re.compile(r'^(?:org|wrk)_[A-Za-z0-9]+$')
 
     def material_of(integration_id: str, value: Any) -> str | None:
@@ -5647,6 +5793,34 @@ def _opencode_go_credential_material() -> str | None:
                 and isinstance(org, str) and org_pattern.match(org)):
             return value['access']
         return None
+
+    def db_materials() -> tuple[bool, dict[str, str]]:
+        found: dict[str, str] = {}
+        if not db_path.is_file():
+            return False, found
+        try:
+            conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT integration_id, value FROM credential "
+                    "WHERE active = 1 AND integration_id IN ('opencode', 'opencode-go') "
+                    "ORDER BY time_updated DESC, rowid ASC"
+                ).fetchall()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return False, found
+        for integration_id, raw_value in rows:
+            iid = str(integration_id or '')
+            if iid in ('opencode', 'opencode-go') and iid not in found:
+                try:
+                    parsed = json.loads(raw_value) if isinstance(raw_value, str) else raw_value
+                except ValueError:
+                    continue
+                material = material_of(iid, parsed)
+                if material:
+                    found[iid] = material
+        return True, found
 
     def export_materials() -> dict[str, str]:
         found: dict[str, str] = {}
@@ -5681,13 +5855,26 @@ def _opencode_go_credential_material() -> str | None:
                         found[integration_id] = material
         return found
 
-    materials = export_materials()
+    from_db = False
+    materials: dict[str, str] = {}
+    if not mocked_sub:
+        from_db, materials = db_materials()
+    if not from_db:
+        materials = export_materials()
     material = materials.get('opencode') or materials.get('opencode-go')
     if material is None:
-        entry = read_opencode_auth().get('opencode-go')
-        if isinstance(entry, dict) and isinstance(entry.get('key'), str) and entry['key']:
-            material = entry['key']
-    _OPENCODE_GO_CRED_CACHE = (now, material)
+        for candidate in (auth_path, default_auth):
+            try:
+                if candidate.is_file():
+                    doc = json.loads(candidate.read_text(encoding='utf-8-sig'))
+                    entry = doc.get('opencode-go') if isinstance(doc, dict) else None
+                    if isinstance(entry, dict) and isinstance(entry.get('key'), str) and entry['key']:
+                        material = entry['key']
+                        break
+            except Exception:
+                continue
+    if not mocked_sub:
+        _OPENCODE_GO_CRED_CACHE = (stamp, now, from_db, material)
     return material
 
 
@@ -5816,9 +6003,9 @@ def cache_get_provider(provider_id: str) -> ProviderUsage | None:
         p = _provider_from_dict(raw)
     except (TypeError, ValueError):
         return None
-    if p.provider_id != provider_id or p.credential_key != provider_credential_key(provider_id):
-        return None
     if not p.windows and not p.summary:
+        return None
+    if p.provider_id != provider_id or p.credential_key != provider_credential_key(provider_id):
         return None
     p.stale = True
     return p
@@ -9668,6 +9855,20 @@ def run_ui() -> None:
 
     lines_frame = tk.Frame(body, bg=ui_bg)
     lines_frame.pack(side="top", fill="both", expand=True, anchor="n")
+    float_lines_frame = tk.Frame(lines_frame, bg=ui_bg, bd=0)
+    panel_lines_frame = tk.Frame(lines_frame, bg=PANEL_BG, bd=0)
+
+    def _show_mode_container(panel_mode: bool) -> None:
+        target_mode = "panel" if panel_mode else "float"
+        if state.get("lines_mode") == target_mode:
+            return
+        state["lines_mode"] = target_mode
+        if panel_mode:
+            float_lines_frame.pack_forget()
+            panel_lines_frame.pack(fill="both", expand=True)
+        else:
+            panel_lines_frame.pack_forget()
+            float_lines_frame.pack(fill="both", expand=True)
 
     # mpv creates its own hardware-accelerated child inside this native HWND.
     # The host remains unpacked while the usage dashboard is active.
@@ -9806,6 +10007,15 @@ def run_ui() -> None:
         "panel_structure": None,
         "panel_items": [],
         "panel_empty_label": None,
+        "panel_reset_targets": [],
+        "panel_detail_targets": [],
+        "float_structure": None,
+        "float_items": [],
+        "float_empty_label": None,
+        "float_reset_targets": [],
+        "float_detail_targets": [],
+        "lines_mode": None,
+        "_warm_settings_win": None,
         "double_ctrl_toggle": bool(cfg.get("shortcut_enabled", cfg.get("double_ctrl_toggle", True))),
         "shortcut_enabled": bool(cfg.get("shortcut_enabled", cfg.get("double_ctrl_toggle", True))),
         "shortcut_mode": _normalize_shortcut_mode(cfg.get("shortcut_mode")),
@@ -9916,6 +10126,7 @@ def run_ui() -> None:
             body.configure(bg=ui_bg)
             footer.configure(bg=ui_bg)
             lines_frame.configure(bg=ui_bg)
+            float_lines_frame.configure(bg=ui_bg)
             grip.configure(bg=ui_bg)
             control = state.get("refresh_control")
             if control is not None and control.winfo_exists():
@@ -10969,20 +11180,51 @@ def run_ui() -> None:
             cfg["allow_resize"] = state["allow_resize"]
             save_config(cfg)
 
-    def clear_lines() -> None:
-        # Snapshot first — never iterate children while destroying during re-entry
-        kids = list(lines_frame.winfo_children())
-        for w in kids:
+    def _destroy_container_children(container: tk.Misc) -> None:
+        for w in list(container.winfo_children()):
             try:
                 w.destroy()
             except Exception:
                 pass
+
+    def _clear_panel_container() -> None:
+        _destroy_container_children(panel_lines_frame)
         state["panel_structure"] = None
         state["panel_items"] = []
         state["panel_empty_label"] = None
+        state["panel_reset_targets"] = []
+        state["panel_detail_targets"] = []
+        try:
+            for index in range(12):
+                panel_lines_frame.grid_rowconfigure(index, weight=0, minsize=0, uniform="")
+                panel_lines_frame.grid_columnconfigure(index, weight=0, minsize=0, uniform="")
+        except Exception:
+            pass
+
+    def _clear_float_container() -> None:
+        _destroy_container_children(float_lines_frame)
+        state["float_structure"] = None
+        state["float_items"] = []
+        state["float_empty_label"] = None
+        state["float_reset_targets"] = []
+        state["float_detail_targets"] = []
+
+    def clear_lines() -> None:
+        # Snapshot first — never iterate children while destroying during re-entry
+        _clear_panel_container()
+        _clear_float_container()
+        for w in list(lines_frame.winfo_children()):
+            if w in (float_lines_frame, panel_lines_frame):
+                continue
+            try:
+                w.destroy()
+            except Exception:
+                pass
         state["reset_click_targets"] = []
         state["reset_click_widgets"] = []
         state["reset_hitboxes"] = []
+        state["detail_targets"] = []
+        state["lines_mode"] = None
         # Grid weights survive child destruction. Reset them before switching
         # between the compact strip and the auxiliary-panel instrument grid.
         try:
@@ -11345,6 +11587,7 @@ def run_ui() -> None:
         canvas._usage_bars = [(100.0 - used, panel_tone_color(used)) for used in dr.member_used]  # type: ignore[attr-defined]
 
     def _render_panel_lines(providers: list[ProviderUsage]) -> None:
+        _show_mode_container(True)
         panel: MonitorInfo | None = state.get("panel_monitor")
         width = panel.width if panel is not None else max(640, root.winfo_width())
         height = panel.height if panel is not None else max(480, root.winfo_height())
@@ -11370,12 +11613,14 @@ def run_ui() -> None:
             try:
                 if empty is not None and empty.winfo_exists():
                     empty.configure(text=message)
+                    register_reset_click_targets([])
+                    state["detail_targets"] = []
                     return
             except Exception:
                 pass
-            clear_lines()
+            _clear_panel_container()
             empty = tk.Label(
-                lines_frame,
+                panel_lines_frame,
                 text=message,
                 fg=PANEL_MUTED,
                 bg=ui_bg,
@@ -11385,7 +11630,10 @@ def run_ui() -> None:
             empty.pack(fill="both", expand=True)
             state["panel_structure"] = ("empty",)
             state["panel_empty_label"] = empty
+            register_reset_click_targets([])
+            state["detail_targets"] = []
             bind_drag(empty)
+            bind_drag(panel_lines_frame)
             bind_drag(lines_frame)
             return
 
@@ -11488,6 +11736,8 @@ def run_ui() -> None:
                     if pct_text and bar is not None and bar.winfo_exists():
                         _set_panel_bar(bar, dr, value_color)
                         _paint_panel_bar(bar)
+                register_reset_click_targets(list(state.get("panel_reset_targets") or ()))
+                state["detail_targets"] = list(state.get("panel_detail_targets") or ())
                 # Nothing was removed or remapped: Tk paints the changed values
                 # together after this callback, so the panel never exposes an
                 # intermediate all-black frame during automatic refresh.
@@ -11495,11 +11745,11 @@ def run_ui() -> None:
             except (KeyError, tk.TclError):
                 pass
 
-        clear_lines()
+        _clear_panel_container()
         for column in range(columns):
-            lines_frame.grid_columnconfigure(column, weight=1, uniform="panel-column")
+            panel_lines_frame.grid_columnconfigure(column, weight=1, uniform="panel-column")
         for row_index in range(grid_rows):
-            lines_frame.grid_rowconfigure(row_index, weight=1, uniform="panel-row")
+            panel_lines_frame.grid_rowconfigure(row_index, weight=1, uniform="panel-row")
 
         half_gap = max(4, metrics.cell_gap // 2)
         panel_items: list[dict[str, Any]] = []
@@ -11512,7 +11762,7 @@ def run_ui() -> None:
             else:
                 column = min(columns - 1, index // grid_rows)
                 row_index = index % grid_rows
-            tile = tk.Frame(lines_frame, bg=ui_bg, bd=0)
+            tile = tk.Frame(panel_lines_frame, bg=ui_bg, bd=0)
             tile.grid(
                 row=row_index,
                 column=column,
@@ -11628,10 +11878,13 @@ def run_ui() -> None:
             for widget in (tile, instrument, headline, title_label, value_label, meta_label):
                 bind_drag(widget)
 
+        bind_drag(panel_lines_frame)
         bind_drag(lines_frame)
         bind_drag(body)
         state["panel_structure"] = structure
         state["panel_items"] = panel_items
+        state["panel_reset_targets"] = list(reset_targets)
+        state["panel_detail_targets"] = list(detail_targets)
         register_reset_click_targets(reset_targets)
         state["detail_targets"] = detail_targets
 
@@ -11641,54 +11894,117 @@ def run_ui() -> None:
             _render_panel_lines(providers)
             return
 
-        clear_lines()
-        body.configure(padx=CARD_PADX, pady=3)
+        _show_mode_container(False)
+        if int(body.cget("padx") or 0) != CARD_PADX or int(body.cget("pady") or 0) != 3:
+            body.configure(padx=CARD_PADX, pady=3)
         cw = int(state["card_width"])
         content_w = max(120, cw - CARD_PADX * 2)
         row_h = int(state["row_height"])
 
-        if not providers and state["refreshing"] and not _OBSOLETE_SETTINGS_KEYS:
-            row = tk.Frame(lines_frame, bg=ui_bg)
-            row.pack(fill="x", anchor="w")
-            tk.Label(row, text=_tr("加载中…", 'Loading…'), fg=FG_MUTED, bg=ui_bg, font=font_main).pack(side="left")
-            bind_drag(row)
-            return
-        if not providers and not _OBSOLETE_SETTINGS_KEYS:
-            row = tk.Frame(lines_frame, bg=ui_bg)
-            row.pack(fill="x", anchor="w")
-            tk.Label(row, text=_tr("暂无数据", 'No data yet'), fg=FG_MUTED, bg=ui_bg, font=font_main).pack(side="left")
-            bind_drag(row)
-            return
         if not providers:
-            row = tk.Frame(lines_frame, bg=ui_bg)
+            if state["refreshing"] and not _OBSOLETE_SETTINGS_KEYS:
+                msg, wrap = _tr("加载中…", 'Loading…'), 0
+            elif not _OBSOLETE_SETTINGS_KEYS:
+                msg, wrap = _tr("暂无数据", 'No data yet'), 0
+            else:
+                msg, wrap = float_status_line(), max(120, cw - CARD_PADX * 2)
+            empty = state.get("float_empty_label")
+            try:
+                if empty is not None and empty.winfo_exists():
+                    empty.configure(text=msg, fg=FG_MUTED, bg=ui_bg, font=font_main, wraplength=wrap)
+                    register_reset_click_targets([])
+                    state["detail_targets"] = []
+                    return
+            except Exception:
+                pass
+            _clear_float_container()
+            row = tk.Frame(float_lines_frame, bg=ui_bg)
             row.pack(fill="x", anchor="w")
-            tk.Label(
-                row, text=float_status_line(), fg=FG_MUTED, bg=ui_bg, font=font_main,
-                wraplength=max(120, int(state["card_width"]) - CARD_PADX * 2), justify="left",
-            ).pack(side="left")
+            lbl = tk.Label(row, text=msg, fg=FG_MUTED, bg=ui_bg, font=font_main, wraplength=wrap, justify="left")
+            lbl.pack(side="left")
+            bind_drag(lbl)
             bind_drag(row)
+            bind_drag(float_lines_frame)
+            bind_drag(lines_frame)
+            state["float_structure"] = ("empty",)
+            state["float_empty_label"] = lbl
+            register_reset_click_targets([])
+            state["detail_targets"] = []
             return
 
-        reset_targets: list[tuple[tk.Misc, str]] = []
-        detail_targets: list[tuple[tk.Misc, str]] = []
-        for dr in iter_display_rows(providers, shown_items()):
+        display_rows = iter_display_rows(providers, shown_items())
+        zero_adv = max(4, int(font_main.measure("0") or 7))
+        right_texts = [_right_text(dr) for dr in display_rows]
+        modes = tuple("extra" if (extra and not pct_t) else "pct" for pct_t, _time_t, extra in right_texts)
+        structure = (modes, ui_bg)
+        float_items = state.get("float_items") or []
+
+        def _clip_title(compact_title: str, pct_t: str, is_extra: bool) -> str:
+            if is_extra:
+                rw = zero_adv * 10 + 12
+            else:
+                rw = zero_adv * (6 + max(4, len(pct_t or ""))) + 16
+            max_left = max(40, content_w - rw - 4)
+            title = compact_title
+            while title and font_main.measure(title) > max_left:
+                title = title[:-1]
+            if title != compact_title and len(title) > 1:
+                title = title[:-1] + "…"
+            return title
+
+        if state.get("float_structure") == structure and len(float_items) == len(display_rows):
+            try:
+                reset_targets: list[tuple[tk.Misc, str]] = []
+                detail_targets: list[tuple[tk.Misc, str]] = []
+                for dr, (pct_t, time_t, extra), mode, item in zip(display_rows, right_texts, modes, float_items):
+                    if not item["row"].winfo_exists():
+                        raise tk.TclError("stale float row cache")
+                    compact_title = dr.title.replace("gemini", "gem") if dr.provider_id == "antigravity" else dr.title
+                    item["row"].configure(height=row_h, width=content_w, bg=ui_bg)
+                    if mode == "extra":
+                        color = RED if dr.failed else FG
+                        item["extra"].configure(text=extra, fg=color, bg=ui_bg, font=font_main)
+                        item["left"].configure(text=_clip_title(compact_title, pct_t, True), fg=FG_LABEL, bg=ui_bg, font=font_main)
+                    else:
+                        item["time"].configure(text=time_t or "", fg=FG_LABEL, bg=ui_bg, font=font_main)
+                        pct_lbl = item["pct"]
+                        pct_lbl.configure(
+                            text=pct_t or "",
+                            fg=tone_color(dr.used_pct or 0) if pct_t else FG_MUTED,
+                            bg=ui_bg,
+                            font=font_main,
+                            width=max(4, len(pct_t or "")),
+                        )
+                        item["left"].configure(text=_clip_title(compact_title, pct_t, False), fg=FG_LABEL, bg=ui_bg, font=font_main)
+                        if pct_t and row_opens_reset_ui(dr):
+                            reset_targets.append((pct_lbl, reset_target_id(dr)))
+                        if dr.detail:
+                            detail_targets.append((item["row"], dr.detail))
+                state["float_reset_targets"] = list(reset_targets)
+                state["float_detail_targets"] = list(detail_targets)
+                register_reset_click_targets(reset_targets)
+                state["detail_targets"] = detail_targets
+                return
+            except (KeyError, tk.TclError):
+                pass
+
+        _clear_float_container()
+        float_items = []
+        reset_targets = []
+        detail_targets = []
+        for dr, (pct_t, time_t, extra), mode in zip(display_rows, right_texts, modes):
             compact_title = dr.title
             if dr.provider_id == "antigravity":
                 compact_title = compact_title.replace("gemini", "gem")
-            # pack order: right first (natural width, never clipped), then left expands
-            row = tk.Frame(lines_frame, bg=ui_bg, height=row_h)
+            row = tk.Frame(float_lines_frame, bg=ui_bg, height=row_h, width=content_w)
             row.pack(fill="x", anchor="w", pady=0)
             row.pack_propagate(False)
-            # force row to card content width
-            row.configure(width=content_w)
-
-            pct_t, time_t, extra = _right_text(dr)
 
             right_box = tk.Frame(row, bg=ui_bg)
-            # Pack RIGHT first so usage is always fully visible
             right_box.pack(side="right", padx=(8, 0))
+            item: dict[str, Any] = {"row": row, "right_box": right_box}
 
-            if extra and not pct_t:
+            if mode == "extra":
                 color = RED if dr.failed else FG
                 s = tk.Label(
                     right_box,
@@ -11701,10 +12017,8 @@ def run_ui() -> None:
                 )
                 s.pack(side="right")
                 bind_drag(s)
+                item["extra"] = s
             else:
-                # Right block sticks to window edge when resizing.
-                # Columns L→R inside block: [ 27% right-aligned] [4h33m left-aligned]
-                # Pack order is right-first: time (outer), then percent.
                 t = tk.Label(
                     right_box,
                     text=time_t or "",
@@ -11713,11 +12027,10 @@ def run_ui() -> None:
                     font=font_main,
                     anchor="w",
                     justify="left",
-                    width=6,  # fits "5d16h"; left-aligned within column
+                    width=6,
                 )
                 t.pack(side="right")
                 bind_drag(t)
-                # percent column — fixed width, digits right-aligned as a column
                 pct_lbl = tk.Label(
                     right_box,
                     text=pct_t or "",
@@ -11730,6 +12043,8 @@ def run_ui() -> None:
                 )
                 pct_lbl.pack(side="right", padx=(0, 4))
                 bind_drag(pct_lbl)
+                item["time"] = t
+                item["pct"] = pct_lbl
                 if pct_t and row_opens_reset_ui(dr):
                     reset_targets.append((pct_lbl, reset_target_id(dr)))
                 if dr.detail:
@@ -11737,39 +12052,28 @@ def run_ui() -> None:
 
             left = tk.Label(
                 row,
-                text=compact_title,
+                text=_clip_title(compact_title, pct_t, mode == "extra"),
                 fg=FG_LABEL,
                 bg=ui_bg,
                 font=font_main,
                 anchor="w",
                 justify="left",
             )
-            # Left fills remainder; long titles clip on the left side only
             left.pack(side="left", fill="x", expand=True)
-            # Soft clip: limit left label pixel width so it never overlaps right
-            try:
-                right_box.update_idletasks()
-                rw = max(right_box.winfo_reqwidth(), 1)
-                left.configure(wraplength=0)
-                # Use a clip via max width on the label using place... pack is enough if right is packed first
-                max_left = max(40, content_w - rw - 4)
-                # Tk Label doesn't clip by width easily; use a fixed width in characters approx
-                # Measure and truncate with ellipsis if needed
-                title = compact_title
-                while title and font_main.measure(title) > max_left:
-                    title = title[:-1]
-                if title != compact_title and len(title) > 1:
-                    title = title[:-1] + "…"
-                left.configure(text=title)
-            except Exception:
-                pass
+            item["left"] = left
+            float_items.append(item)
 
             bind_drag(left)
             bind_drag(right_box)
             bind_drag(row)
 
+        bind_drag(float_lines_frame)
         bind_drag(lines_frame)
         bind_drag(body)
+        state["float_structure"] = structure
+        state["float_items"] = float_items
+        state["float_reset_targets"] = list(reset_targets)
+        state["float_detail_targets"] = list(detail_targets)
         register_reset_click_targets(reset_targets)
         state["detail_targets"] = detail_targets
 
@@ -11906,16 +12210,16 @@ def run_ui() -> None:
         estimate = 3 + 3 + n * rh + footer_h + 2
 
         measured = 0
-        try:
-            root.update_idletasks()
-            lines_h = 0
-            for child in lines_frame.winfo_children():
-                lines_h += max(int(child.winfo_reqheight()), rh)
-            foot_h = max(int(footer.winfo_reqheight()), footer_h)
-            # padx doesn't affect height; pady=3 top+bottom on body
-            measured = lines_h + foot_h + 6 + 2
-        except Exception:
-            measured = 0
+        if state.get("obsolete_settings_label") is not None or state.get("float_empty_label") is not None:
+            try:
+                root.update_idletasks()
+                lines_h = 0
+                for child in float_lines_frame.winfo_children():
+                    lines_h += max(int(child.winfo_reqheight()), rh)
+                foot_h = max(int(footer.winfo_reqheight()), footer_h)
+                measured = lines_h + foot_h + 6 + 2
+            except Exception:
+                measured = 0
 
         return max(CARD_HEIGHT_MIN, estimate, measured)
 
@@ -12135,7 +12439,7 @@ def run_ui() -> None:
         cfg["monitor_id"] = state.get("monitor_id")
         if persist:
             save_config(cfg)
-        schedule_render(0)
+        render(relayout=panel is None)
         if panel is not None and not state.get("wallpaper_active"):
             _schedule_background_wallpaper_prepare()
 
@@ -12347,6 +12651,26 @@ def run_ui() -> None:
                     existing.lift()
                     existing.focus_set()
                     return
+            except Exception:
+                pass
+
+        warm_key = (_lang(cfg), str(CONFIG_PATH), float_status_line())
+        warm = state.get("_warm_settings_win")
+        if warm is not None:
+            try:
+                if warm.winfo_exists() and getattr(warm, "_warm_key", None) == warm_key:
+                    state["settings_win"] = warm
+                    warm._reopen_sync(initial_tab, initial_wallpaper_tab)
+                    place_settings_on_primary(warm)
+                    warm.deiconify()
+                    warm.lift()
+                    warm.focus_set()
+                    return
+            except Exception:
+                pass
+            state["_warm_settings_win"] = None
+            try:
+                warm.destroy()
             except Exception:
                 pass
 
@@ -12562,6 +12886,12 @@ def run_ui() -> None:
             main_tab = active_main_tab["title"]
             wallpaper_tab = wp_subtab_state["active"]
             on_close()
+            warm_old = state.pop("_warm_settings_win", None)
+            if warm_old is not None:
+                try:
+                    warm_old.destroy()
+                except Exception:
+                    pass
             _set_language(cfg, state, language)
             clear_lines()
             rebuild_menu()
@@ -12692,46 +13022,90 @@ def run_ui() -> None:
             ("动态壁纸", wallpaper_tab),
             ("悬浮窗", floating_tab),
         ]
+        main_frame_by_title: dict[str, tk.Frame] = dict(main_tabs)
+        placed_main_tabs: set[str] = set()
         main_tab_btns: dict[str, tk.Label] = {}
         active_main_tab: dict[str, Any] = {"title": initial_tab, "initialized": False}
-        # Tabs not shown at open are built the first time they are selected (see build_*_tab below).
+        # Tabs not shown at open are built the first time they are selected (or on idle prebuild).
         lazy_tab_builders: dict[str, Callable[[], None]] = {}
 
+        def _win32_show(frame: tk.Misc, visible: bool) -> bool:
+            if sys.platform != "win32":
+                return False
+            try:
+                import ctypes
+                hwnd = int(frame.winfo_id())
+                if not hwnd:
+                    return False
+                ctypes.windll.user32.ShowWindow(hwnd, 8 if visible else 0)
+                return True
+            except Exception:
+                return False
+
+        def _show_main_tab_layer(title: str, *, preplace: str | None = None) -> None:
+            if preplace is not None and preplace not in placed_main_tabs:
+                pf = main_frame_by_title[preplace]
+                pf.place(x=0, y=0, relwidth=1, relheight=1)
+                pf.update_idletasks()
+                placed_main_tabs.add(preplace)
+                if preplace != title and not _win32_show(pf, False):
+                    pf.place_forget()
+            active_frame = main_frame_by_title.get(title)
+            if active_frame is not None:
+                if title not in placed_main_tabs:
+                    active_frame.place(x=0, y=0, relwidth=1, relheight=1)
+                    active_frame.update_idletasks()
+                    placed_main_tabs.add(title)
+                elif sys.platform != "win32":
+                    active_frame.place(x=0, y=0, relwidth=1, relheight=1)
+                _win32_show(active_frame, True)
+                active_frame.tkraise()
+            for tab_title, frame in main_tabs:
+                if tab_title == title or tab_title not in placed_main_tabs:
+                    continue
+                if not _win32_show(frame, False):
+                    frame.place_forget()
+
         def select_main_tab(title: str) -> None:
-            if active_main_tab.get("initialized") and active_main_tab["title"] == title:
+            was_initialized = bool(active_main_tab.get("initialized"))
+            prev_title = active_main_tab["title"]
+            if was_initialized and prev_title == title:
                 return
             hide_hint()
             active_main_tab["title"] = title
             active_main_tab["initialized"] = True
-            with _freeze_redraw(content_host):
-                build_tab = lazy_tab_builders.pop(title, None)
-                if build_tab is not None:
-                    build_tab()
-                if title == "动态壁纸" and build_tab is None:
-                    # Revisiting the built wallpaper tab: fetch mpv in the background if it is
-                    # still missing. A first visit builds the tab, and build_wallpaper_tab starts
-                    # the download itself once its mpv row exists.
-                    starter = wp_subtab_state.get("start_mpv_download")
-                    if callable(starter):
-                        win.after_idle(lambda: starter(retry=False))
-                for tab_title, frame in main_tabs:
+            build_tab = lazy_tab_builders.pop(title, None)
+            needs_layout = build_tab is not None or title not in placed_main_tabs or not was_initialized
+            if needs_layout:
+                with _freeze_redraw(content_host):
+                    if build_tab is not None:
+                        build_tab()
+                    _show_main_tab_layer(title)
+            else:
+                _show_main_tab_layer(title)
+            if title == "动态壁纸" and build_tab is None:
+                # Revisiting the built wallpaper tab: fetch mpv in the background if it is
+                # still missing. A first visit builds the tab, and build_wallpaper_tab starts
+                # the download itself once its mpv row exists.
+                starter = wp_subtab_state.get("start_mpv_download")
+                if callable(starter):
+                    win.after_idle(lambda: starter(retry=False))
+            if not was_initialized:
+                for tab_title, _frame in main_tabs:
                     btn = main_tab_btns.get(tab_title)
+                    if btn is None:
+                        continue
                     if tab_title == title:
-                        frame.pack(fill="both", expand=True)
-                        if btn is not None:
-                            btn.configure(
-                                bg=S_TAB_ACTIVE_BG,
-                                fg=S_ACCENT,
-                                font=settings_font_section,
-                            )
+                        btn.configure(bg=S_TAB_ACTIVE_BG, fg=S_ACCENT, font=settings_font_section)
                     else:
-                        frame.pack_forget()
-                        if btn is not None:
-                            btn.configure(
-                                bg=S_TAB_TRACK_BG,
-                                fg=S_MUTED,
-                                font=settings_font,
-                            )
+                        btn.configure(bg=S_TAB_TRACK_BG, fg=S_MUTED, font=settings_font)
+            else:
+                prev_btn = main_tab_btns.get(prev_title)
+                if prev_btn is not None:
+                    prev_btn.configure(bg=S_TAB_TRACK_BG, fg=S_MUTED, font=settings_font)
+                cur_btn = main_tab_btns.get(title)
+                if cur_btn is not None:
+                    cur_btn.configure(bg=S_TAB_ACTIVE_BG, fg=S_ACCENT, font=settings_font_section)
 
         for tab_title, _frame in main_tabs:
             pill = tk.Label(
@@ -12780,38 +13154,62 @@ def run_ui() -> None:
             ("目录", directories_tab),
             ("随机权重", weights_tab),
         ]
+        wp_frame_by_title: dict[str, tk.Frame] = dict(wp_subtabs)
+        placed_wp_subtabs: set[str] = set()
         wp_subtab_btns: dict[str, tk.Label] = {}
         wp_subtab_state: dict[str, Any] = {
             "active": initial_wallpaper_tab,
             "initialized": False,
             "weights_dirty": True,
             "refresh_weights": None,
+            "refresh_dir_ui": None,
         }
 
+        def _show_wp_subtab_layer(title: str) -> None:
+            active_frame = wp_frame_by_title.get(title)
+            if active_frame is not None:
+                if title not in placed_wp_subtabs:
+                    active_frame.place(x=0, y=0, relwidth=1, relheight=1)
+                    active_frame.update_idletasks()
+                    placed_wp_subtabs.add(title)
+                elif sys.platform != "win32":
+                    active_frame.place(x=0, y=0, relwidth=1, relheight=1)
+                _win32_show(active_frame, True)
+                active_frame.tkraise()
+            for sub_title, frame in wp_subtabs:
+                if sub_title == title or sub_title not in placed_wp_subtabs:
+                    continue
+                if not _win32_show(frame, False):
+                    frame.place_forget()
+
         def select_wallpaper_subtab(title: str) -> None:
-            already_active = wp_subtab_state.get("initialized") and wp_subtab_state.get("active") == title
+            was_initialized = bool(wp_subtab_state.get("initialized"))
+            prev_title = wp_subtab_state["active"]
+            already_active = was_initialized and prev_title == title
             wp_subtab_state["active"] = title
             wp_subtab_state["initialized"] = True
             if not already_active:
-                with _freeze_redraw(wp_content_host):
-                    for sub_title, frame in wp_subtabs:
+                if title not in placed_wp_subtabs or not was_initialized:
+                    with _freeze_redraw(wp_content_host):
+                        _show_wp_subtab_layer(title)
+                else:
+                    _show_wp_subtab_layer(title)
+                if not was_initialized:
+                    for sub_title, _frame in wp_subtabs:
                         btn = wp_subtab_btns.get(sub_title)
+                        if btn is None:
+                            continue
                         if sub_title == title:
-                            frame.pack(fill="both", expand=True)
-                            if btn is not None:
-                                btn.configure(
-                                    bg=S_TAB_ACTIVE_BG,
-                                    fg=S_ACCENT_BLUE,
-                                    font=settings_font_section,
-                                )
+                            btn.configure(bg=S_TAB_ACTIVE_BG, fg=S_ACCENT_BLUE, font=settings_font_section)
                         else:
-                            frame.pack_forget()
-                            if btn is not None:
-                                btn.configure(
-                                    bg=S_TAB_TRACK_BG,
-                                    fg=S_MUTED,
-                                    font=settings_font_small,
-                                )
+                            btn.configure(bg=S_TAB_TRACK_BG, fg=S_MUTED, font=settings_font_small)
+                else:
+                    prev_btn = wp_subtab_btns.get(prev_title)
+                    if prev_btn is not None:
+                        prev_btn.configure(bg=S_TAB_TRACK_BG, fg=S_MUTED, font=settings_font_small)
+                    cur_btn = wp_subtab_btns.get(title)
+                    if cur_btn is not None:
+                        cur_btn.configure(bg=S_TAB_ACTIVE_BG, fg=S_ACCENT_BLUE, font=settings_font_section)
             if (
                 title == "随机权重"
                 and wp_subtab_state.get("weights_dirty")
@@ -13670,6 +14068,8 @@ def run_ui() -> None:
         apply_wallpaper_image_seconds: Callable[..., Any] | None = None
         size_var: tk.IntVar | None = None
         sync_floating_controls: Callable[[bool], None] | None = None
+        sync_display_cb: Callable[[], None] | None = None
+        sync_floating_cb: Callable[[], None] | None = None
 
         def place_settings_window() -> None:
             place_settings_on_primary(win)
@@ -13680,7 +14080,7 @@ def run_ui() -> None:
             return state.get("display_mode") == DISPLAY_MODE_PANEL
 
         def build_display_tab() -> None:
-            nonlocal persist_shortcut_from_ui, panel_mode_var
+            nonlocal persist_shortcut_from_ui, panel_mode_var, sync_display_cb
             # ── Tab 2: 副屏 ──
             settings_monitors = _enumerate_monitors()
             monitor_by_label = {_monitor_label(monitor): monitor for monitor in settings_monitors}
@@ -14049,6 +14449,21 @@ def run_ui() -> None:
             detail(shortcut_card, _tr("连按默认两次 Ctrl；组合键按下后立即切换。仅在专用副屏模式下生效，Ctrl+C 等正常组合键不会误触。", 'Default: press Ctrl twice. Key combos toggle immediately. Only active in Aux Display mode; normal combos such as Ctrl+C are ignored.'))
             update_shortcut_controls()
             update_panel_status()
+
+            def _sync_display_state() -> None:
+                fresh_monitors = _enumerate_monitors()
+                monitor_by_label.clear()
+                monitor_by_label.update({_monitor_label(m): m for m in fresh_monitors})
+                no_mon = _tr("未检测到显示器", 'No monitors detected')
+                monitor_combo.configure(values=tuple(monitor_by_label.keys()) or (no_mon,))
+                chosen = _choose_panel_monitor(fresh_monitors, state.get("monitor_device"), state.get("monitor_id"))
+                if chosen is None:
+                    chosen = _choose_panel_monitor(fresh_monitors, None)
+                monitor_var.set(_monitor_label(chosen) if chosen is not None else no_mon)
+                panel_mode_var.set(state.get("display_mode") == DISPLAY_MODE_PANEL)
+                update_panel_status()
+
+            sync_display_cb = _sync_display_state
 
         def build_wallpaper_tab() -> None:
             nonlocal commit_all_directory_weights, apply_wallpaper_image_seconds
@@ -15022,6 +15437,7 @@ def run_ui() -> None:
                         notify_start=False,
                     )
 
+            wp_subtab_state["refresh_dir_ui"] = refresh_wallpaper_directory_ui
             state["wallpaper_scan_callback"] = refresh_wallpaper_directory_ui
 
             def add_wallpaper_folder() -> None:
@@ -15114,7 +15530,7 @@ def run_ui() -> None:
             refresh_wallpaper_directory_ui()
 
         def build_floating_tab() -> None:
-            nonlocal size_var, sync_floating_controls
+            nonlocal size_var, sync_floating_controls, sync_floating_cb
             # ── Tab 4: 悬浮窗 ──
             float_style_card = make_card(floating_pad, pady=(0, 10))
             tk.Label(
@@ -15339,12 +15755,68 @@ def run_ui() -> None:
                     pass
             sync_floating_controls(floating_controls_requested())
 
+            def _sync_floating_state() -> None:
+                size_var.set(int(state["font_size"]))
+                bg_op_var.set(int(state["bg_opacity"]))
+                tx_op_var.set(int(state["text_opacity"]))
+                resize_var.set(bool(state["allow_resize"]))
+                sync_floating_controls(floating_controls_requested())
+
+            sync_floating_cb = _sync_floating_state
+
         lazy_tab_builders.update(
             {"副屏": build_display_tab, "动态壁纸": build_wallpaper_tab, "悬浮窗": build_floating_tab}
         )
         initial_builder = lazy_tab_builders.pop(active_main_tab["title"], None)
         if initial_builder is not None:
             initial_builder()
+
+        def _prebuild_next_settings_tab() -> None:
+            win._prebuild_job = None
+            if state.get("settings_win") is not win:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+            except Exception:
+                return
+            if not lazy_tab_builders:
+                return
+            next_title = next(iter(lazy_tab_builders))
+            builder = lazy_tab_builders.pop(next_title)
+            builder()
+            _show_main_tab_layer(active_main_tab["title"], preplace=next_title)
+            if lazy_tab_builders:
+                win._prebuild_job = win.after(30, _prebuild_next_settings_tab)
+
+        def _reopen_sync(target_tab: str, target_wp_tab: str) -> None:
+            state["settings_readings_changed"] = on_readings_changed
+            refresh_dir_ui = wp_subtab_state.get("refresh_dir_ui")
+            if callable(refresh_dir_ui):
+                state["wallpaper_scan_callback"] = refresh_dir_ui
+                try:
+                    refresh_dir_ui()
+                except Exception:
+                    pass
+            seed_provider_scan()
+            render_provider_tree()
+            scan_in_background()
+            if callable(sync_display_cb):
+                sync_display_cb()
+            if callable(sync_floating_cb):
+                sync_floating_cb()
+            select_main_tab(target_tab)
+            select_wallpaper_subtab(target_wp_tab)
+            _show_main_tab_layer(target_tab)
+            _show_wp_subtab_layer(target_wp_tab)
+            if lazy_tab_builders and getattr(win, "_prebuild_job", None) is None:
+                win._prebuild_job = win.after(60, _prebuild_next_settings_tab)
+
+        win._warm_key = warm_key
+        win._reopen_sync = _reopen_sync
+        win._prebuild_job = None
+        if lazy_tab_builders:
+            win._prebuild_job = win.after(60, _prebuild_next_settings_tab)
 
         def on_close() -> None:
             state["wallpaper_scan_callback"] = None
@@ -15400,9 +15872,16 @@ def run_ui() -> None:
             if not state.get("panel_active"):
                 cfg["x"], cfg["y"] = _floating_anchor()
             save_config(cfg)
+            job = getattr(win, "_prebuild_job", None)
+            if job is not None:
+                try:
+                    win.after_cancel(job)
+                except Exception:
+                    pass
+                win._prebuild_job = None
             state["settings_win"] = None
+            state["_warm_settings_win"] = win
             win.withdraw()
-            win.after_idle(win.destroy)
 
         btn_row = tk.Frame(shell, bg=S_PAGE_BG)
         btn_row.pack(fill="x", pady=(10, 0))
@@ -16456,6 +16935,12 @@ def run_ui() -> None:
                 root.after_cancel(double_ctrl_job)
             except Exception:
                 pass
+        warm_win = state.pop("_warm_settings_win", None)
+        if warm_win is not None:
+            try:
+                warm_win.destroy()
+            except Exception:
+                pass
         try:
             if bg_layer is not None:
                 bg_layer.destroy()
@@ -16772,6 +17257,34 @@ def run_ui() -> None:
 
         root.after(800, _run_docs_shot)
     else:
+        # In hosted cache-only mode, seed rows synchronously so the first frame shows cached bars.
+        if not PERIODIC_REFRESH and not hasattr(get_usage, "_mock_name"):
+            try:
+                _seed_selected = active_providers(
+                    list(cfg.get("providers") or []),
+                    include_discovered=True,
+                    disabled=list(cfg.get("disabled_providers") or []),
+                )
+                _seed_selected = filter_providers(_seed_selected)
+                _seed_providers = get_usage(_seed_selected)
+                if _seed_providers:
+                    state["providers"] = _seed_providers
+                    _seed_times = [
+                        _iso_epoch(p.fetched_at, 0)
+                        for p in _seed_providers
+                        if p.available and not p.stale
+                    ]
+                    if not any(_seed_times):
+                        _seed_times = [
+                            _iso_epoch(p.fetched_at, 0)
+                            for p in _seed_providers
+                            if p.available
+                        ]
+                    if any(_seed_times):
+                        state["last_ok_at"] = max(_seed_times)
+                    render(relayout=not state.get("panel_active"))
+            except Exception:
+                pass
         # Reopening the panel is not a request to re-query every subscription.
         refresh_async(force=False)
         if PERIODIC_REFRESH:

@@ -4230,6 +4230,84 @@ class FloatingPlacementTests(unittest.TestCase):
         self.assertEqual(seen["moved"], (off + 100, off + 100))
         self.assertEqual(seen["after"], (off + 27, off + 298))
 
+    def test_warm_settings_reopens_fast_syncs_state_and_rebuilds_on_language_change(self) -> None:
+        import time
+        import tkinter as tk
+        from unittest import mock
+
+        seen: dict[str, object] = {}
+        monitors_now = [self.PRIMARY]
+        primary_lbl = usage_float_module._monitor_label(self.PRIMARY)
+        secondary_lbl = usage_float_module._monitor_label(self.SECONDARY)
+
+        def find_comboboxes(widget) -> list:
+            out = []
+            for child in widget.winfo_children():
+                if child.winfo_class() == "TCombobox":
+                    out.append(child)
+                out.extend(find_comboboxes(child))
+            return out
+
+        def body(scope) -> None:
+            state = scope["state"]
+            root = scope["root"]
+            with mock.patch.object(tk.Wm, "deiconify"), mock.patch.object(tk.Misc, "focus_set"), \
+                    mock.patch.object(tk.Misc, "lift"), mock.patch.object(usage_float_module, "save_config"):
+                scope["open_settings"](initial_tab="悬浮窗")
+                win1 = state["settings_win"]
+                win1.update_idletasks()
+                win1.tk.call(win1.protocol("WM_DELETE_WINDOW"))
+                seen["closed_none"] = state.get("settings_win") is None
+                seen["warm_kept"] = state.get("_warm_settings_win") is win1
+
+                state["font_size"] = 14
+                t0 = time.perf_counter()
+                scope["open_settings"](initial_tab="悬浮窗")
+                seen["reopen_ms"] = (time.perf_counter() - t0) * 1000
+                win2 = state["settings_win"]
+                seen["reused"] = win2 is win1
+                # Closing after external state change preserves the synced font_size instead of reverting.
+                win2.tk.call(win2.protocol("WM_DELETE_WINDOW"))
+                seen["preserved_font"] = scope["cfg"]["font_size"]
+
+                # Hotplugging a monitor before reopen refreshes the Display tab combobox list.
+                scope["open_settings"](initial_tab="副屏")
+                win_disp = state["settings_win"]
+                disp_combos_before = [
+                    tuple(cb.cget("values"))
+                    for cb in find_comboboxes(win_disp)
+                    if primary_lbl in tuple(cb.cget("values"))
+                ]
+                win_disp.tk.call(win_disp.protocol("WM_DELETE_WINDOW"))
+                monitors_now.append(self.SECONDARY)
+                scope["open_settings"](initial_tab="副屏")
+                disp_combos_after = [
+                    tuple(cb.cget("values"))
+                    for cb in find_comboboxes(state["settings_win"])
+                    if primary_lbl in tuple(cb.cget("values"))
+                ]
+                seen["mon_values_before"] = disp_combos_before
+                seen["mon_values_after"] = disp_combos_after
+                state["settings_win"].tk.call(state["settings_win"].protocol("WM_DELETE_WINDOW"))
+
+                # Changing language invalidates the warm window key and builds a fresh dialog.
+                scope["cfg"]["language"] = "en"
+                scope["open_settings"](initial_tab="用量")
+                win3 = state["settings_win"]
+                seen["rebuilt_on_lang"] = win3 is not win1
+                root.update_idletasks()
+                win3.tk.call(win3.protocol("WM_DELETE_WINDOW"))
+
+        _run_floating_ui({"font_size": 11, "language": "zh"}, lambda: list(monitors_now), body)
+        self.assertTrue(seen["closed_none"])
+        self.assertTrue(seen["warm_kept"])
+        self.assertTrue(seen["reused"])
+        self.assertLess(seen["reopen_ms"], 15.0)
+        self.assertEqual(seen["preserved_font"], 14)
+        self.assertEqual(seen["mon_values_before"], [(primary_lbl,)])
+        self.assertEqual(seen["mon_values_after"], [(primary_lbl, secondary_lbl)])
+        self.assertTrue(seen["rebuilt_on_lang"])
+
 
 if __name__ == "__main__":
     unittest.main()
